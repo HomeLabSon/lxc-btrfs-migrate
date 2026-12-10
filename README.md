@@ -8,18 +8,58 @@ The project also provides inventory and cleanup tools for managing the migration
 
 ## Why migrate?
 
-LXC containers often use bind mounts to access data stored in directories on the Proxmox host. These paths are configured in the container, but they remain ordinary host directories outside Proxmox-managed storage.
+### Root filesystem
 
-This matters most for backups and restores:
+The container root filesystem is already managed by Proxmox and included in normal `vzdump` backups. Migrating it to a native Btrfs subvolume is therefore not primarily about backup inclusion. It is about using the Btrfs storage backend and its native subvolume capabilities: snapshots, copy-on-write clones and storage-level management. This gives Proxmox a storage object it can handle directly instead of a raw disk image file.
 
-- **Ordinary bind mounts are not included in vzdump backups.** Their contents need a separate backup and restore procedure.
-- **Proxmox-managed mount-point volumes can be included in vzdump/PBS backups** by enabling the `backup=1` option for the mount point.
-- **Restores become easier to manage.** Proxmox knows the volume and can recreate it as part of the container restore instead of relying on manually prepared host directories.
-- **Btrfs subvolumes provide native Btrfs capabilities**, such as space-efficient copy-on-write storage and subvolume snapshots, where supported by the configured Proxmox storage and workflow.
+[Read the technical details about Btrfs, copy-on-write and snapshots](#technical-details-btrfs-and-proxmox-storage).
 
-The goal of this project is to move container data from unmanaged host paths to Proxmox-managed Btrfs subvolumes. This brings the data under Proxmox storage management and makes it possible to include eligible mount points in the regular vzdump/PBS backup workflow.
+### Bind mounts
 
-The root filesystem is already part of a normal container backup. Migrating it to a managed Btrfs subvolume is about using the native subvolume format and Btrfs capabilities, not about making the root filesystem visible to vzdump for the first time.
+A traditional bind mount points to an ordinary directory on the Proxmox host. Proxmox does not manage that directory as a storage volume, and **its contents are not included in `vzdump` backups**. They need a separate backup and restore process.
+
+Migrating the data to a Proxmox-managed mount-point volume brings it under Proxmox storage management. Such a volume can be included in container backups by enabling `backup=1` for the mount point. During restore, Proxmox can recreate the managed volume as part of the container instead of relying on a manually prepared host directory.
+
+[Read the technical details about managed mount points, Btrfs and backup behavior](#technical-details-btrfs-and-proxmox-storage).
+
+## Technical details: Btrfs and Proxmox storage
+
+### Copy-on-write (CoW)
+
+Btrfs is a copy-on-write filesystem. When data is changed, Btrfs does not overwrite blocks that are still referenced by an existing snapshot. It writes the changed data to new blocks and updates the metadata to point to the new location. Unchanged data can continue to be shared.
+
+This is the foundation for efficient snapshots and clones: creating a snapshot does not immediately duplicate all the data. Initially, the snapshot mainly adds metadata and references to existing extents. As either the original subvolume or a writable snapshot changes, new blocks are allocated only for the changed data. This can make snapshots and clones very space-efficient.
+
+CoW does not mean that writes are free or that storage usage can never grow. Changed data needs additional space while snapshots still reference the old blocks. Long-lived snapshots can therefore retain blocks that would otherwise be freed. Snapshot retention and free-space monitoring remain important.
+
+### Btrfs subvolumes and snapshots
+
+A Btrfs subvolume is a separately addressable filesystem tree inside a Btrfs filesystem. It looks like a directory when mounted, but Btrfs can manage it as an independent unit. A snapshot is another subvolume that initially shares its data extents with the source.
+
+Proxmox's Btrfs storage backend uses subvolumes for container storage and supports storage-level snapshot operations. This allows Proxmox to create and manage snapshots through its storage layer instead of treating the container data as an unmanaged host directory. The exact operations available depend on the configured storage type and Proxmox version.
+
+### What this means for root filesystems
+
+A root filesystem stored as a Proxmox-managed Btrfs subvolume is a native Btrfs storage object. Proxmox can use the storage backend's snapshot functionality for supported workflows. This is different from merely placing a RAW image file on a Btrfs filesystem: the filesystem underneath may still use CoW, but Proxmox does not manage the file itself as a container subvolume.
+
+The root filesystem remains part of the regular container backup either way. The benefit of migration is native subvolume integration and the associated storage operations, not a change to the basic backup inclusion rule.
+
+### What this means for bind mounts and backups
+
+Proxmox distinguishes between unmanaged bind mounts and storage-backed mount points:
+
+- **Bind mounts** reference host paths outside the Proxmox storage library. Their contents are not included in `vzdump` container backups.
+- **Storage-backed mount points** reference volumes allocated and managed by Proxmox. They can be included in backups with `backup=1`. The option is per mount point and must be enabled deliberately when it is not already set.
+
+For container backup mode `snapshot`, all included volumes must reside on storage that supports snapshots. The Btrfs backend provides this capability for its managed volumes. If a mount point is excluded with `backup=0`, its contents are not part of that container backup.
+
+A Proxmox backup is still not a substitute for an independent backup strategy. Keep suitable backup retention and, where required, an additional off-node or off-site copy.
+
+### Checksums and compression
+
+Btrfs stores checksums for data and metadata. This helps detect corruption. Automatic repair (self-healing) requires another valid copy of the affected data, for example through a suitable redundant Btrfs profile; checksums alone can detect damage but cannot reconstruct missing or corrupted data.
+
+Btrfs also supports transparent filesystem-level compression, for example with `compress=zstd`. Compression is not automatically enabled by simply creating a subvolume; it depends on the mount options and storage configuration. Its effectiveness depends on the data being stored.
 
 ## Features
 
