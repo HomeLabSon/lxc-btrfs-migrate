@@ -10,9 +10,11 @@ The project also provides inventory and cleanup tools for managing the migration
 
 ### Root filesystem
 
-The container root filesystem is already managed by Proxmox and included in normal `vzdump` backups. Migrating it to a native Btrfs subvolume is therefore not primarily about backup inclusion. It is about using the Btrfs storage backend and its native subvolume capabilities: snapshots, copy-on-write clones and storage-level management. This gives Proxmox a storage object it can handle directly instead of a raw disk image file.
+A RAW root-disk image stored as a regular file on Btrfs is a poor fit for a copy-on-write filesystem. The container writes to small regions inside the image, but Btrfs must preserve old file extents whenever they are still referenced (for example by a snapshot) and write changed extents elsewhere. This can cause substantial write amplification, fragmentation and additional space consumption. Snapshots can keep old extents of the large image file alive even when the guest has already overwritten those blocks.
 
-[Read the technical details about Btrfs, copy-on-write and snapshots](#technical-details-btrfs-and-proxmox-storage).
+Migrating the root filesystem to a native Btrfs subvolume removes the RAW image file as an extra storage layer. The container files then reside directly in the Btrfs subvolume, so Btrfs can track changes at the file/data-extent level and Proxmox can use native subvolume snapshots and clones. The root filesystem is already included in normal `vzdump` backups; the point here is avoiding the RAW-on-CoW penalty and gaining native Btrfs storage integration.
+
+[Read the technical details about RAW images on CoW storage, Btrfs subvolumes and snapshots](#technical-details-btrfs-and-proxmox-storage).
 
 ### Bind mounts
 
@@ -38,11 +40,28 @@ A Btrfs subvolume is a separately addressable filesystem tree inside a Btrfs fil
 
 Proxmox's Btrfs storage backend uses subvolumes for container storage and supports storage-level snapshot operations. This allows Proxmox to create and manage snapshots through its storage layer instead of treating the container data as an unmanaged host directory. The exact operations available depend on the configured storage type and Proxmox version.
 
-### What this means for root filesystems
+### Why RAW images are problematic on Btrfs
 
-A root filesystem stored as a Proxmox-managed Btrfs subvolume is a native Btrfs storage object. Proxmox can use the storage backend's snapshot functionality for supported workflows. This is different from merely placing a RAW image file on a Btrfs filesystem: the filesystem underneath may still use CoW, but Proxmox does not manage the file itself as a container subvolume.
+A RAW image is one large regular file that contains the guest's block device. The guest filesystem updates blocks inside that file, often in small and scattered locations. From the host filesystem's perspective, however, these are writes to offsets within one large file.
 
-The root filesystem remains part of the regular container backup either way. The benefit of migration is native subvolume integration and the associated storage operations, not a change to the basic backup inclusion rule.
+Btrfs uses CoW for ordinary data by default. When a part of the RAW file is overwritten, Btrfs cannot overwrite an extent in place if that extent is still shared or referenced by a snapshot. It allocates new space for the changed data and updates the file's extent mapping. The old extent remains allocated as long as a snapshot or another reference needs it.
+
+This mismatch between a guest block device and a host CoW file can lead to:
+
+- **Write amplification:** small guest writes can cause larger host-level CoW work, depending on extent layout and write patterns.
+- **Fragmentation:** repeated overwrites at different offsets can scatter the image's extents across the filesystem and reduce sequential I/O efficiency.
+- **Unexpected space usage:** snapshots retain old extents of the image file. A guest may have freed or overwritten data, but Btrfs cannot release the old host extents while snapshots still reference them.
+- **Snapshot overhead:** snapshots of a large image file share its extents initially, but subsequent guest writes generate new extents while old versions remain pinned by snapshots.
+
+The exact impact depends on workload, extent size, snapshot frequency and mount/storage options. Disabling CoW for image files (for example with `chattr +C` before creating the file) can mitigate some of these effects, but it also changes Btrfs behavior and has trade-offs, including the loss of data checksums for those files. It is not equivalent to storing a container as a native Btrfs subvolume.
+
+### Why native subvolumes are a better fit
+
+With a native Btrfs subvolume, the container's files are ordinary files and directories in the host Btrfs filesystem tree rather than blocks hidden inside one large RAW file. Btrfs can apply CoW to the individual files and their changed extents. Proxmox's Btrfs backend can also manage the subvolume directly and use its snapshot/clone capabilities where supported.
+
+This avoids the extra RAW-image layer and aligns the storage layout with the way Btrfs is designed to manage files, extents and subvolume snapshots. It does not eliminate CoW costs: active snapshots still retain old versions of changed data, and workloads with heavy random writes can still create fragmentation. The advantage is that CoW and snapshots operate on the actual container filesystem data instead of an opaque virtual disk file.
+
+The root filesystem remains part of the regular container backup either way. The benefit of migration is avoiding the RAW-on-CoW mismatch and gaining native subvolume integration, not changing the basic backup inclusion rule.
 
 ### What this means for bind mounts and backups
 
