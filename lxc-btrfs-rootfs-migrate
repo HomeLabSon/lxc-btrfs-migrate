@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-DIR=/usr/local/sbin/lxc-btrfs-migrate
+DIR=/usr/local/lib/lxc-btrfs-migrate
 MOUNTED=0
 source "$DIR/common.sh"
 
