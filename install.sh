@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+# Installer revision: 2026-12-10-2
 set -Eeuo pipefail
 
 REPOSITORY="HomeLabSon/lxc-btrfs-migrate"
@@ -65,8 +66,7 @@ main() {
     archive="$TMPDIR_INSTALL/source.tar.gz"
 
     echo "Lade ${REPOSITORY} (${BRANCH}) ..."
-    curl -fsSL "$BASE_URL" -o "$archive" ||
-        fail "Download fehlgeschlagen."
+    curl -fsSL "$BASE_URL" -o "$archive" || fail "Download fehlgeschlagen."
 
     mkdir -p "$TMPDIR_INSTALL/source"
     tar -xzf "$archive" --strip-components=1 -C "$TMPDIR_INSTALL/source" ||
@@ -77,10 +77,8 @@ main() {
             fail "Datei im Repository fehlt: $script"
     done
 
-    [[ -f "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" ]] ||
-        fail "common.sh fehlt."
-    [[ -f "$TMPDIR_INSTALL/source/bin/lxc-btrfs-migrate" ]] ||
-        fail "Zentrales Kommando fehlt."
+    [[ -f "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" ]] || fail "common.sh fehlt."
+    [[ -f "$TMPDIR_INSTALL/source/bin/lxc-btrfs-migrate" ]] || fail "Zentrales Kommando fehlt."
 
     echo "Installiere Programme ..."
     install -d -m 0755 "$INSTALL_DIR"
@@ -89,12 +87,9 @@ main() {
         install -m 0755 "$TMPDIR_INSTALL/source/$script" "$INSTALL_DIR/$script"
     done
 
-    install -m 0644 \
-        "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" \
-        "$INSTALL_DIR/common.sh"
+    install -m 0644 "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" "$INSTALL_DIR/common.sh"
 
-    # Altes Helper-Verzeichnis entfernen, damit dort das neue
-    # zentrale Kommando gleichen Namens installiert werden kann.
+    # Altes Helper-Verzeichnis entfernen, damit dort das neue zentrale Kommando installiert werden kann.
     if [[ -d "$OLD_HELPER_DIR" ]]; then
         rm -f -- "$OLD_HELPER_DIR/common.sh"
         rmdir -- "$OLD_HELPER_DIR"
