@@ -1,5 +1,7 @@
 # Proxmox LXC Btrfs Migration
 
+[Deutsch](README.de.md)
+
 Scripts to migrate Proxmox VE LXC container root filesystems and bind mounts to Proxmox-managed Btrfs subvolumes.
 
 The project also provides inventory and cleanup tools for managing the migration process.
