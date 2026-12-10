@@ -10,9 +10,11 @@ Das Projekt enthält außerdem Werkzeuge zur Bestandsaufnahme und Bereinigung. D
 
 ### Root-Dateisystem
 
-Das Root-Dateisystem eines Containers wird bereits von Proxmox verwaltet und ist Bestandteil normaler `vzdump`-Backups. Bei seiner Migration auf ein natives Btrfs-Subvolume geht es daher nicht in erster Linie darum, es überhaupt erst in Backups aufzunehmen. Der Vorteil liegt in der Nutzung des Btrfs-Storage-Backends und seiner nativen Subvolume-Funktionen: Snapshots, Copy-on-Write-Klone und Storage-Verwaltung. Proxmox kann damit direkt ein natives Storage-Objekt verwalten, statt lediglich eine RAW-Image-Datei.
+Ein als reguläre Datei auf Btrfs gespeichertes RAW-Root-Image ist eine ungünstige Kombination mit einem Copy-on-Write-Dateisystem. Der Container schreibt häufig kleine Bereiche innerhalb des Images. Btrfs muss dabei alte Dateibereiche erhalten, sobald diese noch referenziert werden – beispielsweise durch einen Snapshot – und geänderte Bereiche an anderer Stelle neu schreiben. Das kann zu erheblicher Schreibverstärkung, Fragmentierung und zusätzlichem Speicherverbrauch führen. Snapshots können alte Bereiche der großen Image-Datei weiter festhalten, obwohl das Gast-System die entsprechenden Blöcke längst überschrieben hat.
 
-[Zu den technischen Hintergründen von Btrfs, Copy-on-Write und Snapshots](#technische-hintergruende-btrfs-und-proxmox-storage).
+Bei der Migration auf ein natives Btrfs-Subvolume entfällt die RAW-Image-Datei als zusätzliche Speicherschicht. Die Dateien des Containers liegen direkt im Btrfs-Subvolume. Btrfs kann Änderungen damit auf Datei- und Datenbereichsebene verwalten und Proxmox native Subvolume-Snapshots und -Klone verwenden. Das Root-Dateisystem ist ohnehin Bestandteil normaler `vzdump`-Backups. Der entscheidende Punkt ist hier, die Nachteile von RAW-Images auf CoW-Storage zu vermeiden und die native Btrfs-Integration zu nutzen.
+
+[Zu den technischen Hintergründen von RAW-Images auf CoW-Storage, Btrfs-Subvolumes und Snapshots](#technische-hintergruende-btrfs-und-proxmox-storage).
 
 ### Bind-Mounts
 
@@ -38,11 +40,28 @@ Ein Btrfs-Subvolume ist ein eigenständig adressierbarer Dateisystembaum innerha
 
 Das Btrfs-Storage-Backend von Proxmox verwendet Subvolumes für Container-Storage und unterstützt Storage-Snapshot-Operationen. Proxmox kann Snapshots dadurch über seine Storage-Schicht erstellen und verwalten, statt die Containerdaten nur als nicht verwaltetes Host-Verzeichnis zu behandeln. Welche Operationen konkret verfügbar sind, hängt vom eingerichteten Storage-Typ und der Proxmox-Version ab.
 
-### Was bedeutet das für Root-Dateisysteme?
+### Warum RAW-Images auf Btrfs problematisch sind
 
-Ein als Proxmox-verwaltetes Btrfs-Subvolume gespeichertes Root-Dateisystem ist ein natives Btrfs-Storage-Objekt. Proxmox kann für unterstützte Abläufe die Snapshot-Funktionen des Storage-Backends nutzen. Das unterscheidet sich davon, lediglich eine RAW-Image-Datei auf einem Btrfs-Dateisystem abzulegen: Das darunterliegende Dateisystem kann zwar ebenfalls CoW verwenden, Proxmox verwaltet die Datei selbst aber nicht als Container-Subvolume.
+Ein RAW-Image ist eine einzige große reguläre Datei, die das Blockgerät des Gast-Systems enthält. Das Gast-Dateisystem verändert Blöcke innerhalb dieser Datei, häufig an kleinen und weit auseinanderliegenden Positionen. Aus Sicht des Host-Dateisystems sind das Schreibzugriffe auf unterschiedliche Offsets innerhalb einer einzigen großen Datei.
 
-Das Root-Dateisystem bleibt in beiden Fällen Bestandteil des regulären Container-Backups. Der Nutzen der Migration ist die native Subvolume-Integration samt den zugehörigen Storage-Funktionen – nicht eine Änderung der grundsätzlichen Backup-Regel.
+Btrfs verwendet standardmäßig CoW für normale Daten. Wird ein Bereich der RAW-Datei überschrieben, kann Btrfs den betroffenen Datenbereich nicht an Ort und Stelle überschreiben, wenn er noch von einem Snapshot oder einer anderen Referenz verwendet wird. Stattdessen wird neuer Speicherplatz belegt und die Zuordnung der Dateibereiche aktualisiert. Der alte Datenbereich bleibt erhalten, solange noch eine Referenz darauf existiert.
+
+Diese Diskrepanz zwischen virtuellem Blockgerät im Gast und einer CoW-Datei auf dem Host kann mehrere Nachteile verursachen:
+
+- **Schreibverstärkung:** Kleine Schreibzugriffe des Gasts können abhängig von Extent-Aufteilung und Schreibmuster deutlich mehr Arbeit auf der Host-Dateisystemebene auslösen.
+- **Fragmentierung:** Wiederholte Änderungen an unterschiedlichen Offsets können die Datenbereiche des Images über das Dateisystem verteilen und die Effizienz sequenzieller I/O-Zugriffe verringern.
+- **Unerwarteter Speicherverbrauch:** Snapshots halten alte Datenbereiche der Image-Datei fest. Das Gast-System kann Daten bereits freigegeben oder überschrieben haben; Btrfs kann die alten Host-Datenbereiche trotzdem nicht freigeben, solange Snapshots darauf verweisen.
+- **Snapshot-Aufwand:** Snapshots einer großen Image-Datei teilen zunächst deren Datenbereiche. Nachfolgende Schreibzugriffe des Gasts erzeugen jedoch neue Datenbereiche, während die alten Versionen durch Snapshots weiter belegt bleiben.
+
+Wie stark diese Effekte auftreten, hängt von Workload, Extent-Größe, Snapshot-Häufigkeit und Mount-/Storage-Optionen ab. Das Deaktivieren von CoW für Image-Dateien (beispielsweise mit `chattr +C` vor dem Anlegen der Datei) kann einige dieser Effekte reduzieren. Es verändert jedoch das Btrfs-Verhalten und hat Nachteile, unter anderem entfallen für diese Dateien die Datenprüfsummen. Es ist kein gleichwertiger Ersatz für ein natives Btrfs-Subvolume.
+
+### Warum native Subvolumes besser passen
+
+Bei einem nativen Btrfs-Subvolume liegen die Dateien und Verzeichnisse des Containers direkt im Btrfs-Dateisystembaum und nicht verborgen als Blöcke innerhalb einer großen RAW-Datei. Btrfs kann CoW auf die einzelnen Dateien und deren geänderte Datenbereiche anwenden. Außerdem kann Proxmox das Subvolume direkt verwalten und – soweit unterstützt – Snapshot- und Klon-Funktionen des Storage-Backends nutzen.
+
+Damit entfällt die zusätzliche RAW-Image-Schicht und die Speicherstruktur entspricht besser der Arbeitsweise von Btrfs mit Dateien, Datenbereichen und Subvolume-Snapshots. Die Kosten von CoW verschwinden dadurch nicht: Aktive Snapshots halten weiterhin alte Versionen geänderter Daten fest, und Workloads mit vielen zufälligen Schreibzugriffen können weiterhin Fragmentierung verursachen. Der Vorteil ist, dass CoW und Snapshots auf den tatsächlichen Container-Dateien arbeiten und nicht auf einer undurchsichtigen virtuellen Festplattendatei.
+
+Das Root-Dateisystem bleibt in beiden Fällen Bestandteil des regulären Container-Backups. Der Nutzen der Migration besteht darin, die ungünstige Kombination aus RAW-Image und CoW zu vermeiden und die native Subvolume-Integration zu nutzen – nicht darin, die grundsätzliche Backup-Regel zu ändern.
 
 ### Was bedeutet das für Bind-Mounts und Backups?
 
