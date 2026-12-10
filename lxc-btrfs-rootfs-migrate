@@ -123,11 +123,11 @@ save_rootfs_state() {
 
     {
         printf 'VMID=%q\n' "$VMID"
-        printf 'OLD_ROOTFS=%q\\n' "$OLD_ROOTFS"
-        printf 'OLD_VOLUME=%q\\n' "$OLD_VOLUME"
-        printf 'STORAGE=%q\\n' "$STORAGE"
-        printf 'TARGET_VOLID=%q\\n' "${TARGET_VOLID:-}"
-        printf 'LOG_FILE=%q\\n' "$LOG_FILE"
+        printf 'OLD_ROOTFS=%q\n' "$OLD_ROOTFS"
+        printf 'OLD_VOLUME=%q\n' "$OLD_VOLUME"
+        printf 'STORAGE=%q\n' "$STORAGE"
+        printf 'TARGET_VOLID=%q\n' "${TARGET_VOLID:-}"
+        printf 'LOG_FILE=%q\n' "$LOG_FILE"
     } > "$tmp"
 
     chmod 0600 "$tmp"
