@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-source /usr/local/sbin/lxc-btrfs-migrate/common.sh
+source /usr/local/lib/lxc-btrfs-migrate/common.sh
 
 ### BEGIN usage ###
 usage() {
