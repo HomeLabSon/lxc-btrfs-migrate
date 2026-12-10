@@ -27,10 +27,10 @@ The project also provides inventory and cleanup tools for managing the migration
 Run the installer as root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HomeLabSon/lxc-btrfs-migrate/main/install.sh | bash
+bash -c 'set -Eeuo pipefail; tmp="$(mktemp -d)"; trap '\''rm -rf -- "$tmp"'\'' EXIT; curl -fsSL "https://codeload.github.com/HomeLabSon/lxc-btrfs-migrate/tar.gz/refs/heads/main" | tar -xz --strip-components=1 -C "$tmp"; bash "$tmp/install.sh"'
 ```
 
-The installer downloads the current `main` branch and installs the command and its helper scripts. Re-running it updates the installed program files. Migration state files, logs, backups and container data are not changed.
+The installer version and source branch are printed before installation. The installer downloads the current `main` branch and installs the command and its helper scripts. Re-running it updates the installed program files. Migration state files, logs, backups and container data are not changed.
 
 ## Usage
 
