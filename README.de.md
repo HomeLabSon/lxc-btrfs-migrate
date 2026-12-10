@@ -27,10 +27,10 @@ Das Projekt enthält außerdem Werkzeuge zur Bestandsaufnahme und Bereinigung. D
 Installer als root ausführen:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HomeLabSon/lxc-btrfs-migrate/main/install.sh | bash
+bash -c 'set -Eeuo pipefail; tmp="$(mktemp -d)"; trap '\''rm -rf -- "$tmp"'\'' EXIT; curl -fsSL "https://codeload.github.com/HomeLabSon/lxc-btrfs-migrate/tar.gz/refs/heads/main" | tar -xz --strip-components=1 -C "$tmp"; bash "$tmp/install.sh"'
 ```
 
-Der Installer lädt den aktuellen Stand des Branches `main` herunter und installiert das zentrale Kommando samt Hilfsprogrammen. Ein erneuter Aufruf aktualisiert die Programmdateien. Migrationszustände, Protokolle, Backups und Containerdaten werden nicht verändert.
+Der Installer gibt seine Versionsnummer sowie Repository und Branch direkt beim Start aus. Er lädt den aktuellen Stand des Branches `main` herunter und installiert das zentrale Kommando samt Hilfsprogrammen. Ein erneuter Aufruf aktualisiert die Programmdateien. Migrationszustände, Protokolle, Backups und Containerdaten werden nicht verändert.
 
 ## Verwendung
 
