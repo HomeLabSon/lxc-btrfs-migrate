@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+LIB_DIR="${LXC_BTRFS_MIGRATE_LIB_DIR:-/usr/local/lib/lxc-btrfs-migrate}"
+
+### BEGIN usage ###
+usage() {
+    cat <<'USAGE'
+Proxmox LXC Btrfs Migration
+
+Verwendung:
+  lxc-btrfs-migrate <BEFEHL> [ARGUMENTE]
+
+Befehle:
+  inventory [--all]
+  rootfs-migrate <VMID> <ZIEL-STORAGE>
+  rootfs-rollback <VMID>
+  bindmount-migrate <VMID> <MP-ID> <ZIEL-STORAGE>
+  bindmount-rollback <VMID> <MP-ID>
+  bindmount-cleanup <VMID> <MP-ID>
+  cleanup <VMID>
+  help
+
+Mit "help" wird diese Hilfe angezeigt.
+USAGE
+}
+### END usage ###
+
+### BEGIN main ###
+main() {
+    local command="${1:-}"
+    local script
+
+    if [[ -z "$command" || "$command" == "help" ||
+          "$command" == "--help" || "$command" == "-h" ]]; then
+        usage
+        exit 0
+    fi
+
+    shift
+
+    case "$command" in
+        inventory)          script="lxc-btrfs-inventory" ;;
+        rootfs-migrate)     script="lxc-btrfs-rootfs-migrate" ;;
+        rootfs-rollback)    script="lxc-btrfs-rootfs-rollback" ;;
+        bindmount-migrate)  script="lxc-btrfs-bindmount-migrate" ;;
+        bindmount-rollback) script="lxc-btrfs-bindmount-rollback" ;;
+        bindmount-cleanup)  script="lxc-btrfs-bindmount-cleanup" ;;
+        cleanup)            script="lxc-btrfs-cleanup" ;;
+        *)
+            echo "FEHLER: Unbekannter Befehl: $command" >&2
+            echo >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+
+    if [[ ! -x "$LIB_DIR/$script" ]]; then
+        echo "FEHLER: Programm nicht gefunden oder nicht ausführbar:" >&2
+        echo "  $LIB_DIR/$script" >&2
+        echo "Bitte Installation prüfen." >&2
+        exit 1
+    fi
+
+    exec "$LIB_DIR/$script" "$@"
+}
+### END main ###
+
+main "$@"
