@@ -126,9 +126,22 @@ lxc-btrfs-migrate cleanup <VMID>
 
 Cleanup permanently removes migration state and may delete obsolete volumes. Use it only after verifying the active configuration and data.
 
-## Project files
+## Repository layout
 
-The individual scripts are implementation details. Use the central `lxc-btrfs-migrate` command for normal operation.
+```text
+.
+├── bin/
+│   └── lxc-btrfs-migrate
+├── lib/
+│   ├── common.sh
+│   └── lxc-btrfs-*
+├── install.sh
+├── README.md
+├── README.de.md
+└── LICENSE
+```
+
+The individual scripts in `lib/` are implementation details. Use the central command in `bin/` for normal operation.
 
 ## License
 

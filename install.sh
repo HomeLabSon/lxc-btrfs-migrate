@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-INSTALLER_VERSION="2026-12-10-3"
+INSTALLER_VERSION="2026-12-10-4"
 set -Eeuo pipefail
 
 REPOSITORY="HomeLabSon/lxc-btrfs-migrate"
@@ -12,13 +12,13 @@ COMMAND_PATH="/usr/local/sbin/lxc-btrfs-migrate"
 OLD_HELPER_DIR="/usr/local/sbin/lxc-btrfs-migrate"
 
 SCRIPTS=(
-    lxc-btrfs-inventory
-    lxc-btrfs-rootfs-migrate
-    lxc-btrfs-rootfs-rollback
-    lxc-btrfs-bindmount-migrate
-    lxc-btrfs-bindmount-rollback
-    lxc-btrfs-bindmount-cleanup
-    lxc-btrfs-cleanup
+    lib/lxc-btrfs-inventory
+    lib/lxc-btrfs-rootfs-migrate
+    lib/lxc-btrfs-rootfs-rollback
+    lib/lxc-btrfs-bindmount-migrate
+    lib/lxc-btrfs-bindmount-rollback
+    lib/lxc-btrfs-bindmount-cleanup
+    lib/lxc-btrfs-cleanup
 )
 
 ### BEGIN fail ###
@@ -82,17 +82,17 @@ main() {
             fail "Datei im Repository fehlt: $script"
     done
 
-    [[ -f "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" ]] || fail "common.sh fehlt."
+    [[ -f "$TMPDIR_INSTALL/source/lib/common.sh" ]] || fail "lib/common.sh fehlt."
     [[ -f "$TMPDIR_INSTALL/source/bin/lxc-btrfs-migrate" ]] || fail "Zentrales Kommando fehlt."
 
     echo "Installiere Programme ..."
     install -d -m 0755 "$INSTALL_DIR"
 
     for script in "${SCRIPTS[@]}"; do
-        install -m 0755 "$TMPDIR_INSTALL/source/$script" "$INSTALL_DIR/$script"
+        install -m 0755 "$TMPDIR_INSTALL/source/$script" "$INSTALL_DIR/${script##*/}"
     done
 
-    install -m 0644 "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" "$INSTALL_DIR/common.sh"
+    install -m 0644 "$TMPDIR_INSTALL/source/lib/common.sh" "$INSTALL_DIR/common.sh"
 
     # Altes Helper-Verzeichnis entfernen, damit dort das neue zentrale Kommando installiert werden kann.
     if [[ -d "$OLD_HELPER_DIR" ]]; then
