@@ -6,6 +6,21 @@ Skripte zur Migration von Proxmox-VE-LXC-Containern und deren Bind-Mounts auf vo
 
 Das Projekt enthält außerdem Werkzeuge zur Bestandsaufnahme und Bereinigung. Die Bedienung erfolgt über ein zentrales Kommando.
 
+## Warum sollte man migrieren?
+
+LXC-Container verwenden häufig Bind-Mounts, um auf Daten in Verzeichnissen des Proxmox-Hosts zuzugreifen. Diese Pfade sind zwar im Container konfiguriert, bleiben aber gewöhnliche Host-Verzeichnisse außerhalb des von Proxmox verwalteten Storages.
+
+Das ist insbesondere bei Backups und Wiederherstellungen relevant:
+
+- **Normale Bind-Mounts werden nicht in vzdump-Backups aufgenommen.** Für ihre Inhalte ist ein separates Backup- und Wiederherstellungsverfahren erforderlich.
+- **Von Proxmox verwaltete Mountpoint-Volumes können in vzdump-/PBS-Backups aufgenommen werden.** Dazu muss für den jeweiligen Mountpoint die Option `backup=1` aktiviert sein.
+- **Wiederherstellungen werden einfacher.** Proxmox kennt das Volume und kann es im Rahmen der Container-Wiederherstellung neu anlegen. Manuell vorbereitete Host-Verzeichnisse sind dafür nicht mehr erforderlich.
+- **Btrfs-Subvolumes bieten native Btrfs-Funktionen**, beispielsweise platzsparendes Copy-on-Write und Subvolume-Snapshots, soweit diese vom eingerichteten Proxmox-Storage und dem jeweiligen Ablauf unterstützt werden.
+
+Ziel dieses Projekts ist es, Containerdaten aus nicht von Proxmox verwalteten Host-Pfaden in Proxmox-verwaltete Btrfs-Subvolumes zu überführen. Damit unterliegen die Daten der Proxmox-Storage-Verwaltung und geeignete Mountpoints können in den regulären vzdump-/PBS-Backup-Ablauf aufgenommen werden.
+
+Das Root-Dateisystem eines Containers ist bereits Bestandteil eines normalen Container-Backups. Seine Migration auf ein verwaltetes Btrfs-Subvolume dient daher der Nutzung des nativen Subvolume-Formats und der Btrfs-Funktionen – nicht dazu, das Root-Dateisystem erstmals für vzdump verfügbar zu machen.
+
 ## Funktionen
 
 - Bestandsaufnahme von LXC-Root-Dateisystemen und Mountpoints
