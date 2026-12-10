@@ -4,99 +4,57 @@
 
 Skripte zur Migration von Proxmox-VE-LXC-Containern und deren Bind-Mounts auf von Proxmox verwaltete Btrfs-Subvolumes.
 
-Das Projekt enthält außerdem Werkzeuge zur Bestandsaufnahme und Bereinigung. Die Bedienung erfolgt über ein zentrales Kommando.
+## Inhaltsverzeichnis
 
-## Warum sollte man migrieren?
+- [Warum migrieren?](#warum-migrieren)
+  - [Root-Dateisystem](#root-dateisystem)
+  - [Bind-Mounts](#bind-mounts)
+- [Voraussetzungen und Projektstatus](#voraussetzungen-und-projektstatus)
+- [Vorbereitung](#vorbereitung)
+- [Installation](#installation)
+- [Verwendung](#verwendung)
+- [Migrationsablauf und Rollback](#migrationsablauf-und-rollback)
+- [Gemeinsam genutzte Bind-Mounts](#gemeinsam-genutzte-bind-mounts)
+- [Zustände, Logs und Bereinigung](#zustände-logs-und-bereinigung)
+- [Grenzen und bekannte Einschränkungen](#grenzen-und-bekannte-einschränkungen)
+- [Deinstallation](#deinstallation)
+- [Technische Hintergründe](#technische-hintergründe)
+
+## Warum migrieren?
 
 ### Root-Dateisystem
 
-Ein als reguläre Datei auf Btrfs gespeichertes RAW-Root-Image ist eine ungünstige Kombination mit einem Copy-on-Write-Dateisystem. Der Container schreibt häufig kleine Bereiche innerhalb des Images. Btrfs muss dabei alte Dateibereiche erhalten, sobald diese noch referenziert werden – beispielsweise durch einen Snapshot – und geänderte Bereiche an anderer Stelle neu schreiben. Das kann zu erheblicher Schreibverstärkung, Fragmentierung und zusätzlichem Speicherverbrauch führen. Snapshots können alte Bereiche der großen Image-Datei weiter festhalten, obwohl das Gast-System die entsprechenden Blöcke längst überschrieben hat.
+Ein RAW-Image auf Btrfs ist eine problematische Kombination: Das Gast-Dateisystem schreibt Blöcke innerhalb einer einzigen großen Datei, während Btrfs diese Datei selbst mit Copy-on-Write (CoW) verwaltet. Bei überschriebenen Bereichen müssen neue Extents angelegt werden; Snapshots können die alten Extents weiter festhalten. Je nach Schreibmuster führt das zu **Schreibverstärkung, starker Fragmentierung und unerwartetem Speicherverbrauch**. Das ist gerade bei dauerhaft schreibenden Containern ein erheblicher Nachteil.
 
-Bei der Migration auf ein natives Btrfs-Subvolume entfällt die RAW-Image-Datei als zusätzliche Speicherschicht. Die Dateien des Containers liegen direkt im Btrfs-Subvolume. Btrfs kann Änderungen damit auf Datei- und Datenbereichsebene verwalten und Proxmox native Subvolume-Snapshots und -Klone verwenden. Das Root-Dateisystem ist ohnehin Bestandteil normaler `vzdump`-Backups. Der entscheidende Punkt ist hier, die Nachteile von RAW-Images auf CoW-Storage zu vermeiden und die native Btrfs-Integration zu nutzen.
+Ein natives Btrfs-Subvolume beseitigt die zusätzliche RAW-Dateischicht. Die Containerdateien liegen direkt auf Btrfs und Proxmox kann das Subvolume über sein Storage-Backend verwalten. Das Rootfs wird auch vorher regulär von `vzdump` gesichert – der Grund für diese Migration ist, die ungünstige RAW-auf-CoW-Kombination zu vermeiden und die nativen Btrfs-Funktionen zu nutzen.
 
-[Zu den technischen Hintergründen von RAW-Images auf CoW-Storage, Btrfs-Subvolumes und Snapshots](#technische-hintergruende-btrfs-und-proxmox-storage).
+[Ausführliche Erklärung: RAW-Images auf CoW-Storage und native Subvolumes](docs/background.de.md#raw-images-auf-cow-storage).
 
 ### Bind-Mounts
 
-Ein herkömmlicher Bind-Mount verweist auf ein gewöhnliches Verzeichnis auf dem Proxmox-Host. Proxmox verwaltet dieses Verzeichnis nicht als Storage-Volume und **nimmt dessen Inhalt nicht in `vzdump`-Backups auf**. Dafür ist ein separates Backup- und Wiederherstellungsverfahren erforderlich.
+Ein klassischer Bind-Mount zeigt auf ein gewöhnliches Verzeichnis des Proxmox-Hosts. Proxmox verwaltet diesen Pfad nicht als Volume; sein Inhalt wird **nicht automatisch in das Container-Backup mit `vzdump` aufgenommen**. Backup und Restore müssen dafür separat organisiert werden.
 
-Durch die Migration auf ein von Proxmox verwaltetes Mountpoint-Volume werden die Daten Teil der Proxmox-Storage-Verwaltung. Ein solches Volume kann mit der Option `backup=1` in Container-Backups aufgenommen werden. Bei einer Wiederherstellung kann Proxmox das verwaltete Volume zusammen mit dem Container neu anlegen, statt ein manuell vorbereitetes Host-Verzeichnis vorauszusetzen.
+Ein Proxmox-verwaltetes Mountpoint-Volume kann dagegen mit `backup=1` in das Container-Backup aufgenommen und beim Restore als Volume wiederhergestellt werden.
 
-[Zu den technischen Hintergründen verwalteter Mountpoints, Btrfs und des Backup-Verhaltens](#technische-hintergruende-btrfs-und-proxmox-storage).
+[Ausführliche Erklärung: Mountpoints, Backup-Verhalten und Btrfs](docs/background.de.md#bind-mounts-und-backups).
 
-## Technische Hintergründe: Btrfs und Proxmox-Storage
+## Voraussetzungen und Projektstatus
 
-### Copy-on-Write (CoW)
+- Proxmox VE mit eingerichtetem Btrfs-Storage vom Typ `btrfs`.
+- Root-Rechte und die Proxmox-Werkzeuge `pct`, `pvesm`.
+- `bash`, `rsync`, `btrfs-progs`, `findmnt`; für Inventory zusätzlich `pveversion`.
+- Ziel-Storage muss für Container-Volumes geeignet und auf dem jeweiligen Node verfügbar sein.
 
-Btrfs ist ein Copy-on-Write-Dateisystem. Werden Daten verändert, überschreibt Btrfs nicht die Blöcke, auf die ein bestehender Snapshot noch verweist. Stattdessen schreibt es die geänderten Daten in neue Blöcke und aktualisiert die Metadaten entsprechend. Unveränderte Daten können weiterhin gemeinsam genutzt werden.
+**Projektstatus:** Praktisch mit Proxmox VE 9.3.1 an Testcontainern erprobt. Keine Aussage über vollständige Kompatibilität mit allen PVE-Versionen oder Storage-Konfigurationen. Die offizielle Proxmox-Dokumentation führt Btrfs-Integration als *Technology Preview*; vor produktivem Einsatz die aktuelle [Proxmox-Btrfs-Dokumentation](https://pve.proxmox.com/pve-docs/chapter-pvesm.html#storage_btrfs) beachten.
 
-Das ist die Grundlage für effiziente Snapshots und Klone: Beim Erstellen eines Snapshots werden nicht sofort sämtliche Daten kopiert. Zunächst entstehen hauptsächlich zusätzliche Metadaten und Referenzen auf bereits vorhandene Datenbereiche. Erst wenn das ursprüngliche Subvolume oder ein beschreibbarer Snapshot verändert wird, benötigt Btrfs neue Blöcke für die geänderten Daten. Dadurch können Snapshots und Klone sehr wenig zusätzlichen Speicherplatz benötigen.
+## Vorbereitung
 
-CoW bedeutet allerdings nicht, dass Schreibvorgänge kostenlos sind oder der Speicherbedarf grundsätzlich nicht wächst. Geänderte Daten benötigen zusätzlichen Platz, solange Snapshots die alten Blöcke weiterhin referenzieren. Langlebige Snapshots können daher Speicherplatz belegen, der ohne sie bereits freigegeben werden könnte. Aufbewahrungsfristen und freier Speicherplatz müssen weiterhin überwacht werden.
+1. Ein aktuelles, getestetes Backup des Containers und der betroffenen Daten erstellen.
+2. Prüfen, ob das Ziel-Storage ausreichend freien Platz für eine vollständige zusätzliche Datenkopie hat. Quelle und Ziel bleiben während der Migration parallel bestehen.
+3. Container-Konfiguration und Mountpoints prüfen. Insbesondere gemeinsam genutzte Pfade, verschachtelte Mounts und unprivilegierte Container betrachten.
+4. Im Cluster sicherstellen, dass das Storage auf dem Node verfügbar ist, auf dem der Container läuft. Dieses Btrfs-Storage ist kein Ersatz für clusterweite Replikation oder Shared Storage.
 
-### Btrfs-Subvolumes und Snapshots
-
-Ein Btrfs-Subvolume ist ein eigenständig adressierbarer Dateisystembaum innerhalb eines Btrfs-Dateisystems. Es sieht beim Einhängen wie ein gewöhnliches Verzeichnis aus, kann von Btrfs aber als eigenständige Einheit verwaltet werden. Ein Snapshot ist ein weiteres Subvolume, das seine Datenbereiche zunächst mit dem Ausgangs-Subvolume gemeinsam nutzt.
-
-Das Btrfs-Storage-Backend von Proxmox verwendet Subvolumes für Container-Storage und unterstützt Storage-Snapshot-Operationen. Proxmox kann Snapshots dadurch über seine Storage-Schicht erstellen und verwalten, statt die Containerdaten nur als nicht verwaltetes Host-Verzeichnis zu behandeln. Welche Operationen konkret verfügbar sind, hängt vom eingerichteten Storage-Typ und der Proxmox-Version ab.
-
-### Warum RAW-Images auf Btrfs problematisch sind
-
-Ein RAW-Image ist eine einzige große reguläre Datei, die das Blockgerät des Gast-Systems enthält. Das Gast-Dateisystem verändert Blöcke innerhalb dieser Datei, häufig an kleinen und weit auseinanderliegenden Positionen. Aus Sicht des Host-Dateisystems sind das Schreibzugriffe auf unterschiedliche Offsets innerhalb einer einzigen großen Datei.
-
-Btrfs verwendet standardmäßig CoW für normale Daten. Wird ein Bereich der RAW-Datei überschrieben, kann Btrfs den betroffenen Datenbereich nicht an Ort und Stelle überschreiben, wenn er noch von einem Snapshot oder einer anderen Referenz verwendet wird. Stattdessen wird neuer Speicherplatz belegt und die Zuordnung der Dateibereiche aktualisiert. Der alte Datenbereich bleibt erhalten, solange noch eine Referenz darauf existiert.
-
-Diese Diskrepanz zwischen virtuellem Blockgerät im Gast und einer CoW-Datei auf dem Host kann mehrere Nachteile verursachen:
-
-- **Schreibverstärkung:** Kleine Schreibzugriffe des Gasts können abhängig von Extent-Aufteilung und Schreibmuster deutlich mehr Arbeit auf der Host-Dateisystemebene auslösen.
-- **Fragmentierung:** Wiederholte Änderungen an unterschiedlichen Offsets können die Datenbereiche des Images über das Dateisystem verteilen und die Effizienz sequenzieller I/O-Zugriffe verringern.
-- **Unerwarteter Speicherverbrauch:** Snapshots halten alte Datenbereiche der Image-Datei fest. Das Gast-System kann Daten bereits freigegeben oder überschrieben haben; Btrfs kann die alten Host-Datenbereiche trotzdem nicht freigeben, solange Snapshots darauf verweisen.
-- **Snapshot-Aufwand:** Snapshots einer großen Image-Datei teilen zunächst deren Datenbereiche. Nachfolgende Schreibzugriffe des Gasts erzeugen jedoch neue Datenbereiche, während die alten Versionen durch Snapshots weiter belegt bleiben.
-
-Wie stark diese Effekte auftreten, hängt von Workload, Extent-Größe, Snapshot-Häufigkeit und Mount-/Storage-Optionen ab. Das Deaktivieren von CoW für Image-Dateien (beispielsweise mit `chattr +C` vor dem Anlegen der Datei) kann einige dieser Effekte reduzieren. Es verändert jedoch das Btrfs-Verhalten und hat Nachteile, unter anderem entfallen für diese Dateien die Datenprüfsummen. Es ist kein gleichwertiger Ersatz für ein natives Btrfs-Subvolume.
-
-### Warum native Subvolumes besser passen
-
-Bei einem nativen Btrfs-Subvolume liegen die Dateien und Verzeichnisse des Containers direkt im Btrfs-Dateisystembaum und nicht verborgen als Blöcke innerhalb einer großen RAW-Datei. Btrfs kann CoW auf die einzelnen Dateien und deren geänderte Datenbereiche anwenden. Außerdem kann Proxmox das Subvolume direkt verwalten und – soweit unterstützt – Snapshot- und Klon-Funktionen des Storage-Backends nutzen.
-
-Damit entfällt die zusätzliche RAW-Image-Schicht und die Speicherstruktur entspricht besser der Arbeitsweise von Btrfs mit Dateien, Datenbereichen und Subvolume-Snapshots. Die Kosten von CoW verschwinden dadurch nicht: Aktive Snapshots halten weiterhin alte Versionen geänderter Daten fest, und Workloads mit vielen zufälligen Schreibzugriffen können weiterhin Fragmentierung verursachen. Der Vorteil ist, dass CoW und Snapshots auf den tatsächlichen Container-Dateien arbeiten und nicht auf einer undurchsichtigen virtuellen Festplattendatei.
-
-Das Root-Dateisystem bleibt in beiden Fällen Bestandteil des regulären Container-Backups. Der Nutzen der Migration besteht darin, die ungünstige Kombination aus RAW-Image und CoW zu vermeiden und die native Subvolume-Integration zu nutzen – nicht darin, die grundsätzliche Backup-Regel zu ändern.
-
-### Was bedeutet das für Bind-Mounts und Backups?
-
-Proxmox unterscheidet zwischen nicht verwalteten Bind-Mounts und Storage-basierten Mountpoints:
-
-- **Bind-Mounts** verweisen auf Host-Pfade außerhalb der Proxmox-Storage-Verwaltung. Ihre Inhalte werden nicht in Container-Backups mit `vzdump` aufgenommen.
-- **Storage-basierte Mountpoints** verweisen auf Volumes, die von Proxmox angelegt und verwaltet werden. Sie können mit `backup=1` in Backups aufgenommen werden. Die Option gilt pro Mountpoint und muss ausdrücklich aktiviert sein, sofern sie nicht bereits gesetzt ist.
-
-Beim Container-Backup-Modus `snapshot` müssen alle eingeschlossenen Volumes auf einem Storage liegen, das Snapshots unterstützt. Das Btrfs-Backend stellt diese Funktion für seine verwalteten Volumes bereit. Wird ein Mountpoint mit `backup=0` ausgeschlossen, sind seine Daten nicht Bestandteil dieses Container-Backups.
-
-Ein Proxmox-Backup ersetzt weiterhin keine unabhängige Backup-Strategie. Sinnvolle Aufbewahrungsfristen und – falls erforderlich – eine zusätzliche Kopie außerhalb des Proxmox-Hosts oder an einem anderen Standort bleiben wichtig.
-
-### Prüfsummen und Kompression
-
-Btrfs speichert Prüfsummen für Daten und Metadaten. Damit lassen sich Beschädigungen erkennen. Eine automatische Reparatur (Self-Healing) setzt eine weitere gültige Datenkopie voraus, beispielsweise durch ein geeignetes redundantes Btrfs-Profil. Prüfsummen allein können Schäden erkennen, aber verlorene oder beschädigte Daten nicht rekonstruieren.
-
-Btrfs unterstützt außerdem transparente Kompression auf Dateisystemebene, beispielsweise mit `compress=zstd`. Durch das bloße Anlegen eines Subvolumes wird Kompression nicht automatisch aktiviert; sie hängt von den Mount-Optionen und der Storage-Konfiguration ab. Wie viel Speicherplatz sich einsparen lässt, hängt von den gespeicherten Daten ab.
-
-## Funktionen
-
-- Bestandsaufnahme von LXC-Root-Dateisystemen und Mountpoints
-- Migration von Container-Root-Dateisystemen auf Proxmox-verwaltete Btrfs-Subvolumes
-- Migration von Bind-Mounts auf Proxmox-verwaltete Btrfs-Subvolumes
-- Separate Rollback-Funktionen für Root-Dateisysteme und Bind-Mounts
-- Bereinigungswerkzeuge
-- Zentrales Kommandozeilenprogramm
-
-## Voraussetzungen
-
-- Proxmox VE
-- In Proxmox eingerichteter Btrfs-Storage
-- Root-Rechte
-- Bash
-- Proxmox-Werkzeuge wie `pct` und `pvesm`
-- Weitere verwendete Werkzeuge, darunter `rsync`, `btrfs` und `findmnt`
+Es gibt keine allgemeine `--dry-run`-Funktion. Das Inventory arbeitet lesend.
 
 ## Installation
 
@@ -106,11 +64,11 @@ Installer als root ausführen:
 bash -c 'set -Eeuo pipefail; tmp="$(mktemp -d)"; trap '\''rm -rf -- "$tmp"'\'' EXIT; curl -fsSL "https://codeload.github.com/HomeLabSon/lxc-btrfs-migrate/tar.gz/refs/heads/main" | tar -xz --strip-components=1 -C "$tmp"; bash "$tmp/install.sh"'
 ```
 
-Der Installer gibt seine Versionsnummer sowie Repository und Branch direkt beim Start aus. Er lädt den aktuellen Stand des Branches `main` herunter und installiert das zentrale Kommando samt Hilfsprogrammen. Ein erneuter Aufruf aktualisiert die Programmdateien. Migrationszustände, Protokolle, Backups und Containerdaten werden nicht verändert.
+Der Installer lädt den aktuellen Stand von `main`. Für reproduzierbare Installationen sollte ein geprüfter Release-Tag verwendet werden, sobald einer veröffentlicht ist. Der Installer aktualisiert Programmdateien; Migrationszustände, Logs und Containerdaten bleiben unverändert.
 
 ## Verwendung
 
-Alle verfügbaren Befehle anzeigen:
+Alle Befehle anzeigen:
 
 ```bash
 lxc-btrfs-migrate help
@@ -118,29 +76,19 @@ lxc-btrfs-migrate help
 
 ### Bestandsaufnahme
 
-Container und Mountpoints anzeigen, bei denen eine Migration oder Prüfung offen ist:
-
 ```bash
 lxc-btrfs-migrate inventory
-```
-
-Vollständige Bestandsaufnahme:
-
-```bash
 lxc-btrfs-migrate inventory --all
 ```
 
-Das Inventory arbeitet ausschließlich lesend.
+Ohne `--all` werden nur offene bzw. zu prüfende Einträge angezeigt. Inventory verändert keine Konfigurationen oder Volumes.
 
 ### Root-Dateisystem migrieren
 
+Der Container muss **gestoppt** sein:
+
 ```bash
 lxc-btrfs-migrate rootfs-migrate <VMID> <ZIEL-STORAGE>
-```
-
-Beispiel:
-
-```bash
 lxc-btrfs-migrate rootfs-migrate 119 nvme_storage
 ```
 
@@ -152,13 +100,10 @@ lxc-btrfs-migrate rootfs-rollback <VMID>
 
 ### Bind-Mount migrieren
 
+Der Container muss zur Erkennung des Mountpoints zunächst **laufen**. Das Skript stoppt ihn anschließend für Kopie und Umschaltung:
+
 ```bash
 lxc-btrfs-migrate bindmount-migrate <VMID> <MP-ID> <ZIEL-STORAGE>
-```
-
-Beispiel:
-
-```bash
 lxc-btrfs-migrate bindmount-migrate 119 mp0 nvme_storage
 ```
 
@@ -168,52 +113,72 @@ Rollback:
 lxc-btrfs-migrate bindmount-rollback <VMID> <MP-ID>
 ```
 
-### Gemeinsame Bind-Mounts
+## Migrationsablauf und Rollback
 
-Host-Verzeichnisse, die von mehreren Containern gemeinsam verwendet werden, werden **nicht automatisch als Gruppe migriert**.
+- Das Ziel wird als Proxmox-verwaltetes Subvolume mit `pvesm alloc --format subvol` angelegt.
+- Kopiert wird mit `rsync -aHAX --numeric-ids`; anschließend vergleicht ein Prüflauf mit Prüfsummen (`rsync -aHAXnci --numeric-ids`) Quelle und Ziel.
+- Es wird keine Sparse-Option verwendet. Der temporäre Platzbedarf kann daher in der Größenordnung der tatsächlich belegten Quelldaten liegen. CoW-/Snapshot-Overhead und Reserve zusätzlich einplanen.
+- Beim Rootfs muss der Container bereits vor Beginn gestoppt sein. Beim Bind-Mount wird er vor dem Kopieren gestoppt. Die Downtime umfasst mindestens Kopie, Prüfsummenvergleich, Konfigurationsumschaltung und Start; sie hängt von Datenmenge und Storage-Leistung ab.
+- Die ursprünglichen Daten bleiben nach erfolgreicher Umschaltung erhalten. Die CT-Konfiguration wird zusätzlich unter `/root/<VMID>.conf.before-...` gesichert.
+- Rollback schaltet die Konfiguration auf die ursprüngliche Quelle zurück. Das neue Volume bleibt zunächst bestehen.
+- Cleanup löscht nach Prüfung und ausdrücklicher Bestätigung das nicht mehr aktive Volume sowie Statusdatei und Log. Danach ist das Skript-Rollback nicht mehr möglich.
 
-Ein gemeinsam genutztes Verzeichnis darf nur einmal migriert werden:
+## Gemeinsam genutzte Bind-Mounts
 
-1. Alle Container stoppen, die das Verzeichnis verwenden.
-2. Einen Container für die Migration auswählen.
-3. Das gemeinsame Verzeichnis genau einmal migrieren.
-4. Die Mount-Konfigurationen der übrigen Container auf das neue, von Proxmox verwaltete Volume umstellen.
-5. Container starten und Funktion prüfen.
+Gemeinsam genutzte Host-Pfade werden nicht automatisch als Gruppe migriert. Das Skript arbeitet mit genau einem CT und einer Mount-ID:
 
-Das gleiche Quellverzeichnis darf nicht für jeden Container separat migriert werden. Andernfalls entstehen getrennte Datenkopien und die gemeinsame Nutzung geht verloren.
+1. Alle verwendenden Container stoppen.
+2. Den Pfad genau einmal migrieren.
+3. Die Mount-Konfigurationen der anderen Container manuell auf dasselbe neue Volume umstellen.
+4. Backup- und Restore-Verantwortung festlegen, bevor Cleanup oder Löschen eines Containers erfolgt.
 
-### Bereinigung
+**Achtung:** Das neue Volume wird im Kontext des CT angelegt, über den migriert wurde. Mehrere CT-Konfigurationen können anschließend dasselbe Volume referenzieren. Damit kann das Volume in mehreren Container-Backups auftauchen, sofern bei allen Referenzen `backup=1` gesetzt ist. Den ursprünglichen Owner-CT nicht löschen oder dessen Volume freigeben, solange andere CTs davon abhängen. Bei dauerhaft gemeinsam genutzten Daten kann ein bewusst verwaltetes Btrfs-Subvolume außerhalb des CT-Volume-Lebenszyklus passender sein.
 
-Bind-Mount-Migration bereinigen:
+## Zustände, Logs und Bereinigung
+
+Statusdateien und Logs liegen unter:
+
+```text
+/var/backup/lxc-migration/<VMID>-rootfs.conf
+/var/backup/lxc-migration/<VMID>-rootfs.log
+/var/backup/lxc-migration/<VMID>-<MP-ID>.conf
+/var/backup/lxc-migration/<VMID>-<MP-ID>.log
+```
+
+Zustandsdateien werden mit Modus `0600` angelegt. Konfigurationssicherungen liegen unter `/root/`.
+
+Einzelnen Bind-Mount bereinigen:
 
 ```bash
 lxc-btrfs-migrate bindmount-cleanup <VMID> <MP-ID>
 ```
 
-Abgeschlossene Migrationen eines Containers bereinigen:
+Alle abgeschlossenen Migrationen eines CT prüfen und bereinigen:
 
 ```bash
 lxc-btrfs-migrate cleanup <VMID>
 ```
 
-Cleanup entfernt endgültig Migrationszustände und kann nicht mehr benötigte Volumes löschen. Erst nach Prüfung der aktiven Konfiguration und Daten ausführen.
+Cleanup prüft Referenzen in CT-Konfigurationen und verlangt die Eingabe von `LOESCHEN`. Es löscht endgültig nicht mehr aktive Volumes und die zugehörigen Zustände/Logs. Vorher sicherstellen, dass keine externen Abhängigkeiten oder Snapshots die Daten noch benötigen.
 
-## Repository-Struktur
+## Grenzen und bekannte Einschränkungen
 
-```text
-.
-├── bin/
-│   └── lxc-btrfs-migrate
-├── lib/
-│   ├── common.sh
-│   └── lxc-btrfs-*
-├── install.sh
-├── README.md
-├── README.de.md
-└── LICENSE
-```
+- **Unprivilegierte Container / UID-GID:** Kopiert wird mit numerischen IDs und ohne Mapping-Logik. Die vorhandenen numerischen Eigentümer der Host-Quelle werden übernommen. Bei idmap-Konfigurationen oder abweichenden UID/GID-Mappings Ownership ausdrücklich prüfen.
+- **Mountpoint-Optionen:** Die vorhandene Optionsliste wird übernommen; `backup=1` wird gesetzt bzw. erzwungen. Das Skript interpretiert die Optionen nicht fachlich und validiert ihre Kompatibilität mit dem Ziel-Storage nicht.
+- **Verschachtelte Mounts:** Verschachtelte Mounts unterhalb des Quellpfads werden nicht gesondert erkannt. Vorher prüfen; rsync kann deren sichtbare Inhalte sonst mitkopieren.
+- **Snapshots:** Vorhandene CT-Snapshots werden nicht gesondert erkannt oder behandelt. Snapshot-Abhängigkeiten vor Migration, Rollback und Cleanup manuell prüfen.
+- **Cluster / HA / Replikation:** Das Ziel ist ein lokales Btrfs-Storage-Volume. HA-Failover auf einen anderen Node und Proxmox-Replikation werden nicht eingerichtet. Nicht auf ein Storage migrieren, das auf dem Ziel-Node nicht verfügbar ist.
+- **Quota / Größe:** Das Ziel-Subvolume wird mit Größe `0` angelegt. Eine vorhandene Mountpoint-Option `size=` wird als Konfigurationstext übernommen, aber vom Skript nicht als Btrfs-Quota eingerichtet oder geprüft.
+- **Dry-run:** Es gibt keinen Migrations-Dry-Run. Nur `inventory` arbeitet lesend.
 
-Die einzelnen Skripte in `lib/` sind interne Implementierungsdetails. Für die normale Bedienung das zentrale Kommando in `bin/` verwenden.
+## Deinstallation
+
+Es gibt derzeit keinen Deinstallationsbefehl. Installiert werden `/usr/local/sbin/lxc-btrfs-migrate` und Hilfsprogramme unter `/usr/local/lib/lxc-btrfs-migrate/`. Nach Abschluss aller Migrationen und Sicherung benötigter Zustandsinformationen können diese Programmdateien manuell entfernt werden. Migrierte Volumes und Containerdaten werden dadurch nicht gelöscht.
+
+## Technische Hintergründe
+
+- [Deutsch: Btrfs-CoW, RAW-Images, Subvolumes und Backup-Verhalten](docs/background.de.md)
+- [English: Btrfs CoW, RAW images, subvolumes and backup behaviour](docs/background.en.md)
 
 ## Lizenz
 

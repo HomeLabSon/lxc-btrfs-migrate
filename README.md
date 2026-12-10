@@ -4,99 +4,57 @@
 
 Scripts to migrate Proxmox VE LXC container root filesystems and bind mounts to Proxmox-managed Btrfs subvolumes.
 
-The project also provides inventory and cleanup tools for managing the migration process.
+## Table of contents
+
+- [Why migrate?](#why-migrate)
+  - [Root filesystem](#root-filesystem)
+  - [Bind mounts](#bind-mounts)
+- [Requirements and project status](#requirements-and-project-status)
+- [Preparation](#preparation)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Migration process and rollback](#migration-process-and-rollback)
+- [Shared bind mounts](#shared-bind-mounts)
+- [State, logs and cleanup](#state-logs-and-cleanup)
+- [Limitations](#limitations-and-known-constraints)
+- [Uninstallation](#uninstallation)
+- [Technical background](#technical-background)
 
 ## Why migrate?
 
 ### Root filesystem
 
-A RAW root-disk image stored as a regular file on Btrfs is a poor fit for a copy-on-write filesystem. The container writes to small regions inside the image, but Btrfs must preserve old file extents whenever they are still referenced (for example by a snapshot) and write changed extents elsewhere. This can cause substantial write amplification, fragmentation and additional space consumption. Snapshots can keep old extents of the large image file alive even when the guest has already overwritten those blocks.
+A RAW image on Btrfs is a poor combination: the guest filesystem writes blocks inside one large file, while Btrfs manages that file with copy-on-write (CoW). Overwritten regions require new extents, and snapshots can keep old extents alive. Depending on the write pattern, this can cause **write amplification, severe fragmentation and unexpected space consumption**. For containers with sustained write activity, this is a significant drawback.
 
-Migrating the root filesystem to a native Btrfs subvolume removes the RAW image file as an extra storage layer. The container files then reside directly in the Btrfs subvolume, so Btrfs can track changes at the file/data-extent level and Proxmox can use native subvolume snapshots and clones. The root filesystem is already included in normal `vzdump` backups; the point here is avoiding the RAW-on-CoW penalty and gaining native Btrfs storage integration.
+A native Btrfs subvolume removes the extra RAW-file layer. Container files live directly on Btrfs, and Proxmox can manage the subvolume through its storage backend. The root filesystem is already included in normal `vzdump` backups; the reason for this migration is to avoid the unfavourable RAW-on-CoW combination and use native Btrfs integration.
 
-[Read the technical details about RAW images on CoW storage, Btrfs subvolumes and snapshots](#technical-details-btrfs-and-proxmox-storage).
+[Detailed explanation: RAW images on CoW storage and native subvolumes](docs/background.en.md#raw-images-on-cow-storage).
 
 ### Bind mounts
 
-A traditional bind mount points to an ordinary directory on the Proxmox host. Proxmox does not manage that directory as a storage volume, and **its contents are not included in `vzdump` backups**. They need a separate backup and restore process.
+A traditional bind mount points to an ordinary directory on the Proxmox host. Proxmox does not manage that path as a volume, so its contents are **not automatically included in container `vzdump` backups**. Backup and restore must be handled separately.
 
-Migrating the data to a Proxmox-managed mount-point volume brings it under Proxmox storage management. Such a volume can be included in container backups by enabling `backup=1` for the mount point. During restore, Proxmox can recreate the managed volume as part of the container instead of relying on a manually prepared host directory.
+A Proxmox-managed mount-point volume can instead be included in the container backup with `backup=1` and restored as a managed volume.
 
-[Read the technical details about managed mount points, Btrfs and backup behavior](#technical-details-btrfs-and-proxmox-storage).
+[Detailed explanation: mount points, backup behaviour and Btrfs](docs/background.en.md#bind-mounts-and-backups).
 
-## Technical details: Btrfs and Proxmox storage
+## Requirements and project status
 
-### Copy-on-write (CoW)
+- Proxmox VE with a configured Btrfs storage of type `btrfs`.
+- Root privileges and Proxmox tools `pct` and `pvesm`.
+- `bash`, `rsync`, `btrfs-progs`, `findmnt`; inventory also uses `pveversion`.
+- Target storage must support container volumes and be available on the node running the container.
 
-Btrfs is a copy-on-write filesystem. When data is changed, Btrfs does not overwrite blocks that are still referenced by an existing snapshot. It writes the changed data to new blocks and updates the metadata to point to the new location. Unchanged data can continue to be shared.
+**Project status:** Practically tested with Proxmox VE 9.3.1 on test containers. This does not imply full compatibility with every PVE version or storage configuration. Proxmox's official documentation labels Btrfs integration a *technology preview*. Check the current [Proxmox Btrfs documentation](https://pve.proxmox.com/pve-docs/chapter-pvesm.html#storage_btrfs) before production use.
 
-This is the foundation for efficient snapshots and clones: creating a snapshot does not immediately duplicate all the data. Initially, the snapshot mainly adds metadata and references to existing extents. As either the original subvolume or a writable snapshot changes, new blocks are allocated only for the changed data. This can make snapshots and clones very space-efficient.
+## Preparation
 
-CoW does not mean that writes are free or that storage usage can never grow. Changed data needs additional space while snapshots still reference the old blocks. Long-lived snapshots can therefore retain blocks that would otherwise be freed. Snapshot retention and free-space monitoring remain important.
+1. Create a current, tested backup of the container and affected data.
+2. Ensure the target storage has enough free space for a complete additional copy. Source and target coexist during migration.
+3. Review the container configuration and mount points, especially shared paths, nested mounts and unprivileged containers.
+4. In a cluster, ensure the storage is available on the node running the container. This Btrfs storage is not a replacement for cluster-wide replication or shared storage.
 
-### Btrfs subvolumes and snapshots
-
-A Btrfs subvolume is a separately addressable filesystem tree inside a Btrfs filesystem. It looks like a directory when mounted, but Btrfs can manage it as an independent unit. A snapshot is another subvolume that initially shares its data extents with the source.
-
-Proxmox's Btrfs storage backend uses subvolumes for container storage and supports storage-level snapshot operations. This allows Proxmox to create and manage snapshots through its storage layer instead of treating the container data as an unmanaged host directory. The exact operations available depend on the configured storage type and Proxmox version.
-
-### Why RAW images are problematic on Btrfs
-
-A RAW image is one large regular file that contains the guest's block device. The guest filesystem updates blocks inside that file, often in small and scattered locations. From the host filesystem's perspective, however, these are writes to offsets within one large file.
-
-Btrfs uses CoW for ordinary data by default. When a part of the RAW file is overwritten, Btrfs cannot overwrite an extent in place if that extent is still shared or referenced by a snapshot. It allocates new space for the changed data and updates the file's extent mapping. The old extent remains allocated as long as a snapshot or another reference needs it.
-
-This mismatch between a guest block device and a host CoW file can lead to:
-
-- **Write amplification:** small guest writes can cause larger host-level CoW work, depending on extent layout and write patterns.
-- **Fragmentation:** repeated overwrites at different offsets can scatter the image's extents across the filesystem and reduce sequential I/O efficiency.
-- **Unexpected space usage:** snapshots retain old extents of the image file. A guest may have freed or overwritten data, but Btrfs cannot release the old host extents while snapshots still reference them.
-- **Snapshot overhead:** snapshots of a large image file share its extents initially, but subsequent guest writes generate new extents while old versions remain pinned by snapshots.
-
-The exact impact depends on workload, extent size, snapshot frequency and mount/storage options. Disabling CoW for image files (for example with `chattr +C` before creating the file) can mitigate some of these effects, but it also changes Btrfs behavior and has trade-offs, including the loss of data checksums for those files. It is not equivalent to storing a container as a native Btrfs subvolume.
-
-### Why native subvolumes are a better fit
-
-With a native Btrfs subvolume, the container's files are ordinary files and directories in the host Btrfs filesystem tree rather than blocks hidden inside one large RAW file. Btrfs can apply CoW to the individual files and their changed extents. Proxmox's Btrfs backend can also manage the subvolume directly and use its snapshot/clone capabilities where supported.
-
-This avoids the extra RAW-image layer and aligns the storage layout with the way Btrfs is designed to manage files, extents and subvolume snapshots. It does not eliminate CoW costs: active snapshots still retain old versions of changed data, and workloads with heavy random writes can still create fragmentation. The advantage is that CoW and snapshots operate on the actual container filesystem data instead of an opaque virtual disk file.
-
-The root filesystem remains part of the regular container backup either way. The benefit of migration is avoiding the RAW-on-CoW mismatch and gaining native subvolume integration, not changing the basic backup inclusion rule.
-
-### What this means for bind mounts and backups
-
-Proxmox distinguishes between unmanaged bind mounts and storage-backed mount points:
-
-- **Bind mounts** reference host paths outside the Proxmox storage library. Their contents are not included in `vzdump` container backups.
-- **Storage-backed mount points** reference volumes allocated and managed by Proxmox. They can be included in backups with `backup=1`. The option is per mount point and must be enabled deliberately when it is not already set.
-
-For container backup mode `snapshot`, all included volumes must reside on storage that supports snapshots. The Btrfs backend provides this capability for its managed volumes. If a mount point is excluded with `backup=0`, its contents are not part of that container backup.
-
-A Proxmox backup is still not a substitute for an independent backup strategy. Keep suitable backup retention and, where required, an additional off-node or off-site copy.
-
-### Checksums and compression
-
-Btrfs stores checksums for data and metadata. This helps detect corruption. Automatic repair (self-healing) requires another valid copy of the affected data, for example through a suitable redundant Btrfs profile; checksums alone can detect damage but cannot reconstruct missing or corrupted data.
-
-Btrfs also supports transparent filesystem-level compression, for example with `compress=zstd`. Compression is not automatically enabled by simply creating a subvolume; it depends on the mount options and storage configuration. Its effectiveness depends on the data being stored.
-
-## Features
-
-- Inventory of LXC root filesystems and mount points
-- Migration of container root filesystems to Proxmox-managed Btrfs subvolumes
-- Migration of bind mounts to Proxmox-managed Btrfs subvolumes
-- Separate rollback operations for root filesystems and bind mounts
-- Cleanup utilities
-- One central command-line interface
-
-## Requirements
-
-- Proxmox VE
-- Btrfs storage configured in Proxmox VE
-- Root privileges
-- Bash
-- Proxmox utilities such as `pct` and `pvesm`
-- Additional utilities used by the scripts, including `rsync`, `btrfs` and `findmnt`
+There is no general `--dry-run` mode. Inventory is read-only.
 
 ## Installation
 
@@ -106,11 +64,11 @@ Run the installer as root:
 bash -c 'set -Eeuo pipefail; tmp="$(mktemp -d)"; trap '\''rm -rf -- "$tmp"'\'' EXIT; curl -fsSL "https://codeload.github.com/HomeLabSon/lxc-btrfs-migrate/tar.gz/refs/heads/main" | tar -xz --strip-components=1 -C "$tmp"; bash "$tmp/install.sh"'
 ```
 
-The installer version and source branch are printed before installation. The installer downloads the current `main` branch and installs the command and its helper scripts. Re-running it updates the installed program files. Migration state files, logs, backups and container data are not changed.
+The installer downloads the current `main` branch. For reproducible installations, use a verified release tag once one is published. The installer updates program files; migration state, logs and container data are left unchanged.
 
 ## Usage
 
-Show all available commands:
+Show all commands:
 
 ```bash
 lxc-btrfs-migrate help
@@ -118,31 +76,19 @@ lxc-btrfs-migrate help
 
 ### Inventory
 
-Show containers and mount points that still require migration or review:
-
 ```bash
 lxc-btrfs-migrate inventory
-```
-
-Show the complete inventory:
-
-```bash
 lxc-btrfs-migrate inventory --all
 ```
 
-The inventory is read-only.
+Without `--all`, only open or review-required entries are shown. Inventory does not modify configurations or volumes.
 
 ### Root filesystem migration
 
-Migrate a container root filesystem to a Proxmox-managed storage volume:
+The container must be **stopped**:
 
 ```bash
 lxc-btrfs-migrate rootfs-migrate <VMID> <TARGET-STORAGE>
-```
-
-Example:
-
-```bash
 lxc-btrfs-migrate rootfs-migrate 119 nvme_storage
 ```
 
@@ -154,15 +100,10 @@ lxc-btrfs-migrate rootfs-rollback <VMID>
 
 ### Bind mount migration
 
-Migrate a container mount point to a Proxmox-managed storage volume:
+The container must initially be **running** so the mount point can be detected. The script then stops it for copying and switching:
 
 ```bash
 lxc-btrfs-migrate bindmount-migrate <VMID> <MP-ID> <TARGET-STORAGE>
-```
-
-Example:
-
-```bash
 lxc-btrfs-migrate bindmount-migrate 119 mp0 nvme_storage
 ```
 
@@ -172,52 +113,72 @@ Rollback:
 lxc-btrfs-migrate bindmount-rollback <VMID> <MP-ID>
 ```
 
-### Shared bind mounts
+## Migration process and rollback
 
-Shared host directories used by multiple containers are **not migrated automatically as a group**.
+- The target is created as a Proxmox-managed subvolume using `pvesm alloc --format subvol`.
+- Data is copied with `rsync -aHAX --numeric-ids`, then source and target are compared using checksums via `rsync -aHAXnci --numeric-ids`.
+- No sparse option is used. Temporary space can be on the order of the source data actually occupied; allow additional headroom for CoW/snapshot overhead.
+- The rootfs container must already be stopped before migration starts. For bind mounts, the container is stopped before copying. Downtime includes copying, checksum verification, configuration switching and startup; duration depends on data size and storage performance.
+- Original data is retained after a successful switch. The CT configuration is also saved under `/root/<VMID>.conf.before-...`.
+- Rollback switches the configuration back to the original source. The new volume is initially retained.
+- Cleanup deletes the inactive volume, state file and log only after inspection and explicit confirmation. Script rollback is no longer possible after cleanup.
 
-Migrate a shared directory only once:
+## Shared bind mounts
 
-1. Stop all containers using the shared directory.
-2. Select one container for the migration.
-3. Migrate the shared directory once.
-4. Update the mount configuration of the other containers to reference the new Proxmox-managed volume.
-5. Start and verify the containers.
+Shared host paths are not migrated as a group. The script operates on one CT and one mount ID:
 
-Do not migrate the same source directory independently for each container. This would create separate copies and break the shared-data arrangement.
+1. Stop every container using the path.
+2. Migrate the path exactly once.
+3. Manually update the other containers' mount configurations to reference the same new volume.
+4. Decide backup and restore ownership before cleanup or deleting any container.
 
-### Cleanup
+**Warning:** The new volume is allocated in the context of the CT used for migration. Multiple CT configurations can then reference the same volume. It may consequently appear in multiple container backups if `backup=1` is set on each reference. Do not delete the original owner CT or free its volume while other CTs depend on it. For permanently shared data, a deliberately managed Btrfs subvolume outside the CT-volume lifecycle may be more appropriate.
 
-Clean up a bind mount migration:
+## State, logs and cleanup
+
+State files and logs are stored under:
+
+```text
+/var/backup/lxc-migration/<VMID>-rootfs.conf
+/var/backup/lxc-migration/<VMID>-rootfs.log
+/var/backup/lxc-migration/<VMID>-<MP-ID>.conf
+/var/backup/lxc-migration/<VMID>-<MP-ID>.log
+```
+
+State files are created with mode `0600`. Configuration backups are stored under `/root/`.
+
+Clean up one bind mount migration:
 
 ```bash
 lxc-btrfs-migrate bindmount-cleanup <VMID> <MP-ID>
 ```
 
-Clean up completed migrations for a container:
+Inspect and clean up all completed migrations for a CT:
 
 ```bash
 lxc-btrfs-migrate cleanup <VMID>
 ```
 
-Cleanup permanently removes migration state and may delete obsolete volumes. Use it only after verifying the active configuration and data.
+Cleanup checks references in CT configurations and requires the word `LOESCHEN`. It permanently deletes inactive volumes and related state/log files. Ensure no external dependencies or snapshots still require the data.
 
-## Repository layout
+## Limitations and known constraints
 
-```text
-.
-├── bin/
-│   └── lxc-btrfs-migrate
-├── lib/
-│   ├── common.sh
-│   └── lxc-btrfs-*
-├── install.sh
-├── README.md
-├── README.de.md
-└── LICENSE
-```
+- **Unprivileged containers / UID-GID:** Data is copied using numeric IDs without mapping logic. Existing numeric ownership on the host source is preserved. For idmap configurations or non-standard UID/GID mappings, explicitly verify ownership before and after migration.
+- **Mount-point options:** The existing option list is retained, and `backup=1` is set or enforced. The script does not interpret each option or validate compatibility with the target storage.
+- **Nested mounts:** Nested mounts below the source path are not detected separately. Check before migration; rsync may otherwise copy their visible contents.
+- **Snapshots:** Existing CT snapshots are not specifically detected or handled. Manually check snapshot dependencies before migration, rollback and cleanup.
+- **Cluster / HA / replication:** The target is a local Btrfs storage volume. These scripts do not configure HA failover to another node or Proxmox replication. Do not migrate to storage unavailable on the target node.
+- **Quota / size:** The target subvolume is allocated with size `0`. An existing `size=` mount-point option is retained as configuration text, but the script does not configure or verify a Btrfs quota for it.
+- **Dry run:** There is no migration dry-run. Only `inventory` is read-only.
 
-The individual scripts in `lib/` are implementation details. Use the central command in `bin/` for normal operation.
+## Uninstallation
+
+There is currently no uninstall command. Installation consists of `/usr/local/sbin/lxc-btrfs-migrate` and helpers under `/usr/local/lib/lxc-btrfs-migrate/`. After all migrations are complete and required state information has been saved, these program files can be removed manually. Migrated volumes and container data are not deleted.
+
+## Technical background
+
+- [Deutsch: Btrfs-CoW, RAW-Images, Subvolumes und Backup-Verhalten](docs/background.de.md)
+- [English: Btrfs CoW, RAW images, subvolumes and backup behaviour](docs/background.en.md)
 
 ## License
 
