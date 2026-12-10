@@ -8,18 +8,58 @@ Das Projekt enthält außerdem Werkzeuge zur Bestandsaufnahme und Bereinigung. D
 
 ## Warum sollte man migrieren?
 
-LXC-Container verwenden häufig Bind-Mounts, um auf Daten in Verzeichnissen des Proxmox-Hosts zuzugreifen. Diese Pfade sind zwar im Container konfiguriert, bleiben aber gewöhnliche Host-Verzeichnisse außerhalb des von Proxmox verwalteten Storages.
+### Root-Dateisystem
 
-Das ist insbesondere bei Backups und Wiederherstellungen relevant:
+Das Root-Dateisystem eines Containers wird bereits von Proxmox verwaltet und ist Bestandteil normaler `vzdump`-Backups. Bei seiner Migration auf ein natives Btrfs-Subvolume geht es daher nicht in erster Linie darum, es überhaupt erst in Backups aufzunehmen. Der Vorteil liegt in der Nutzung des Btrfs-Storage-Backends und seiner nativen Subvolume-Funktionen: Snapshots, Copy-on-Write-Klone und Storage-Verwaltung. Proxmox kann damit direkt ein natives Storage-Objekt verwalten, statt lediglich eine RAW-Image-Datei.
 
-- **Normale Bind-Mounts werden nicht in vzdump-Backups aufgenommen.** Für ihre Inhalte ist ein separates Backup- und Wiederherstellungsverfahren erforderlich.
-- **Von Proxmox verwaltete Mountpoint-Volumes können in vzdump-/PBS-Backups aufgenommen werden.** Dazu muss für den jeweiligen Mountpoint die Option `backup=1` aktiviert sein.
-- **Wiederherstellungen werden einfacher.** Proxmox kennt das Volume und kann es im Rahmen der Container-Wiederherstellung neu anlegen. Manuell vorbereitete Host-Verzeichnisse sind dafür nicht mehr erforderlich.
-- **Btrfs-Subvolumes bieten native Btrfs-Funktionen**, beispielsweise platzsparendes Copy-on-Write und Subvolume-Snapshots, soweit diese vom eingerichteten Proxmox-Storage und dem jeweiligen Ablauf unterstützt werden.
+[Zu den technischen Hintergründen von Btrfs, Copy-on-Write und Snapshots](#technische-hintergruende-btrfs-und-proxmox-storage).
 
-Ziel dieses Projekts ist es, Containerdaten aus nicht von Proxmox verwalteten Host-Pfaden in Proxmox-verwaltete Btrfs-Subvolumes zu überführen. Damit unterliegen die Daten der Proxmox-Storage-Verwaltung und geeignete Mountpoints können in den regulären vzdump-/PBS-Backup-Ablauf aufgenommen werden.
+### Bind-Mounts
 
-Das Root-Dateisystem eines Containers ist bereits Bestandteil eines normalen Container-Backups. Seine Migration auf ein verwaltetes Btrfs-Subvolume dient daher der Nutzung des nativen Subvolume-Formats und der Btrfs-Funktionen – nicht dazu, das Root-Dateisystem erstmals für vzdump verfügbar zu machen.
+Ein herkömmlicher Bind-Mount verweist auf ein gewöhnliches Verzeichnis auf dem Proxmox-Host. Proxmox verwaltet dieses Verzeichnis nicht als Storage-Volume und **nimmt dessen Inhalt nicht in `vzdump`-Backups auf**. Dafür ist ein separates Backup- und Wiederherstellungsverfahren erforderlich.
+
+Durch die Migration auf ein von Proxmox verwaltetes Mountpoint-Volume werden die Daten Teil der Proxmox-Storage-Verwaltung. Ein solches Volume kann mit der Option `backup=1` in Container-Backups aufgenommen werden. Bei einer Wiederherstellung kann Proxmox das verwaltete Volume zusammen mit dem Container neu anlegen, statt ein manuell vorbereitetes Host-Verzeichnis vorauszusetzen.
+
+[Zu den technischen Hintergründen verwalteter Mountpoints, Btrfs und des Backup-Verhaltens](#technische-hintergruende-btrfs-und-proxmox-storage).
+
+## Technische Hintergründe: Btrfs und Proxmox-Storage
+
+### Copy-on-Write (CoW)
+
+Btrfs ist ein Copy-on-Write-Dateisystem. Werden Daten verändert, überschreibt Btrfs nicht die Blöcke, auf die ein bestehender Snapshot noch verweist. Stattdessen schreibt es die geänderten Daten in neue Blöcke und aktualisiert die Metadaten entsprechend. Unveränderte Daten können weiterhin gemeinsam genutzt werden.
+
+Das ist die Grundlage für effiziente Snapshots und Klone: Beim Erstellen eines Snapshots werden nicht sofort sämtliche Daten kopiert. Zunächst entstehen hauptsächlich zusätzliche Metadaten und Referenzen auf bereits vorhandene Datenbereiche. Erst wenn das ursprüngliche Subvolume oder ein beschreibbarer Snapshot verändert wird, benötigt Btrfs neue Blöcke für die geänderten Daten. Dadurch können Snapshots und Klone sehr wenig zusätzlichen Speicherplatz benötigen.
+
+CoW bedeutet allerdings nicht, dass Schreibvorgänge kostenlos sind oder der Speicherbedarf grundsätzlich nicht wächst. Geänderte Daten benötigen zusätzlichen Platz, solange Snapshots die alten Blöcke weiterhin referenzieren. Langlebige Snapshots können daher Speicherplatz belegen, der ohne sie bereits freigegeben werden könnte. Aufbewahrungsfristen und freier Speicherplatz müssen weiterhin überwacht werden.
+
+### Btrfs-Subvolumes und Snapshots
+
+Ein Btrfs-Subvolume ist ein eigenständig adressierbarer Dateisystembaum innerhalb eines Btrfs-Dateisystems. Es sieht beim Einhängen wie ein gewöhnliches Verzeichnis aus, kann von Btrfs aber als eigenständige Einheit verwaltet werden. Ein Snapshot ist ein weiteres Subvolume, das seine Datenbereiche zunächst mit dem Ausgangs-Subvolume gemeinsam nutzt.
+
+Das Btrfs-Storage-Backend von Proxmox verwendet Subvolumes für Container-Storage und unterstützt Storage-Snapshot-Operationen. Proxmox kann Snapshots dadurch über seine Storage-Schicht erstellen und verwalten, statt die Containerdaten nur als nicht verwaltetes Host-Verzeichnis zu behandeln. Welche Operationen konkret verfügbar sind, hängt vom eingerichteten Storage-Typ und der Proxmox-Version ab.
+
+### Was bedeutet das für Root-Dateisysteme?
+
+Ein als Proxmox-verwaltetes Btrfs-Subvolume gespeichertes Root-Dateisystem ist ein natives Btrfs-Storage-Objekt. Proxmox kann für unterstützte Abläufe die Snapshot-Funktionen des Storage-Backends nutzen. Das unterscheidet sich davon, lediglich eine RAW-Image-Datei auf einem Btrfs-Dateisystem abzulegen: Das darunterliegende Dateisystem kann zwar ebenfalls CoW verwenden, Proxmox verwaltet die Datei selbst aber nicht als Container-Subvolume.
+
+Das Root-Dateisystem bleibt in beiden Fällen Bestandteil des regulären Container-Backups. Der Nutzen der Migration ist die native Subvolume-Integration samt den zugehörigen Storage-Funktionen – nicht eine Änderung der grundsätzlichen Backup-Regel.
+
+### Was bedeutet das für Bind-Mounts und Backups?
+
+Proxmox unterscheidet zwischen nicht verwalteten Bind-Mounts und Storage-basierten Mountpoints:
+
+- **Bind-Mounts** verweisen auf Host-Pfade außerhalb der Proxmox-Storage-Verwaltung. Ihre Inhalte werden nicht in Container-Backups mit `vzdump` aufgenommen.
+- **Storage-basierte Mountpoints** verweisen auf Volumes, die von Proxmox angelegt und verwaltet werden. Sie können mit `backup=1` in Backups aufgenommen werden. Die Option gilt pro Mountpoint und muss ausdrücklich aktiviert sein, sofern sie nicht bereits gesetzt ist.
+
+Beim Container-Backup-Modus `snapshot` müssen alle eingeschlossenen Volumes auf einem Storage liegen, das Snapshots unterstützt. Das Btrfs-Backend stellt diese Funktion für seine verwalteten Volumes bereit. Wird ein Mountpoint mit `backup=0` ausgeschlossen, sind seine Daten nicht Bestandteil dieses Container-Backups.
+
+Ein Proxmox-Backup ersetzt weiterhin keine unabhängige Backup-Strategie. Sinnvolle Aufbewahrungsfristen und – falls erforderlich – eine zusätzliche Kopie außerhalb des Proxmox-Hosts oder an einem anderen Standort bleiben wichtig.
+
+### Prüfsummen und Kompression
+
+Btrfs speichert Prüfsummen für Daten und Metadaten. Damit lassen sich Beschädigungen erkennen. Eine automatische Reparatur (Self-Healing) setzt eine weitere gültige Datenkopie voraus, beispielsweise durch ein geeignetes redundantes Btrfs-Profil. Prüfsummen allein können Schäden erkennen, aber verlorene oder beschädigte Daten nicht rekonstruieren.
+
+Btrfs unterstützt außerdem transparente Kompression auf Dateisystemebene, beispielsweise mit `compress=zstd`. Durch das bloße Anlegen eines Subvolumes wird Kompression nicht automatisch aktiviert; sie hängt von den Mount-Optionen und der Storage-Konfiguration ab. Wie viel Speicherplatz sich einsparen lässt, hängt von den gespeicherten Daten ab.
 
 ## Funktionen
 
