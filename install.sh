@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+REPOSITORY="HomeLabSon/lxc-btrfs-migrate"
+BRANCH="main"
+BASE_URL="https://codeload.github.com/${REPOSITORY}/tar.gz/refs/heads/${BRANCH}"
+
+INSTALL_DIR="/usr/local/lib/lxc-btrfs-migrate"
+COMMAND_PATH="/usr/local/sbin/lxc-btrfs-migrate"
+OLD_HELPER_DIR="/usr/local/sbin/lxc-btrfs-migrate"
+
+SCRIPTS=(
+    lxc-btrfs-inventory
+    lxc-btrfs-rootfs-migrate
+    lxc-btrfs-rootfs-rollback
+    lxc-btrfs-bindmount-migrate
+    lxc-btrfs-bindmount-rollback
+    lxc-btrfs-bindmount-cleanup
+    lxc-btrfs-cleanup
+)
+
+### BEGIN fail ###
+fail() {
+    echo "FEHLER: $*" >&2
+    exit 1
+}
+### END fail ###
+
+### BEGIN main ###
+main() {
+    local tmpdir archive script unexpected
+
+    [[ "$EUID" -eq 0 ]] ||
+        fail "Installer muss als root ausgeführt werden."
+
+    for cmd in curl tar install mktemp find; do
+        command -v "$cmd" >/dev/null 2>&1 ||
+            fail "Benötigtes Kommando fehlt: $cmd"
+    done
+
+    # Das bisherige Verzeichnis enthielt nur common.sh.
+    # Andere Inhalte werden nicht entfernt.
+    if [[ -L "$OLD_HELPER_DIR" ]]; then
+        fail "Altes Hilfsverzeichnis ist ein Symlink: $OLD_HELPER_DIR"
+    elif [[ -d "$OLD_HELPER_DIR" ]]; then
+        unexpected="$(
+            find "$OLD_HELPER_DIR" -mindepth 1 -maxdepth 1 \
+                ! -name common.sh -print -quit
+        )"
+        [[ -z "$unexpected" ]] ||
+            fail "Unerwarteter Inhalt im alten Hilfsverzeichnis: $unexpected"
+
+        if [[ -e "$OLD_HELPER_DIR/common.sh" &&
+              ! -f "$OLD_HELPER_DIR/common.sh" ]]; then
+            fail "Alte common.sh ist keine reguläre Datei."
+        fi
+    elif [[ -e "$OLD_HELPER_DIR" ]]; then
+        fail "Installationspfad ist bereits belegt: $OLD_HELPER_DIR"
+    fi
+
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf -- "$tmpdir"' EXIT
+    archive="$tmpdir/source.tar.gz"
+
+    echo "Lade ${REPOSITORY} (${BRANCH}) ..."
+    curl -fsSL "$BASE_URL" -o "$archive" ||
+        fail "Download fehlgeschlagen."
+
+    mkdir -p "$tmpdir/source"
+    tar -xzf "$archive" --strip-components=1 -C "$tmpdir/source" ||
+        fail "Archiv konnte nicht entpackt werden."
+
+    for script in "${SCRIPTS[@]}"; do
+        [[ -f "$tmpdir/source/$script" ]] ||
+            fail "Datei im Repository fehlt: $script"
+    done
+
+    [[ -f "$tmpdir/source/lxc-btrfs-migrate/common.sh" ]] ||
+        fail "common.sh fehlt."
+    [[ -f "$tmpdir/source/bin/lxc-btrfs-migrate" ]] ||
+        fail "Zentrales Kommando fehlt."
+
+    echo "Installiere Programme ..."
+    install -d -m 0755 "$INSTALL_DIR"
+
+    for script in "${SCRIPTS[@]}"; do
+        install -m 0755 "$tmpdir/source/$script" "$INSTALL_DIR/$script"
+    done
+
+    install -m 0644 \
+        "$tmpdir/source/lxc-btrfs-migrate/common.sh" \
+        "$INSTALL_DIR/common.sh"
+
+    # Altes Helper-Verzeichnis entfernen, damit dort das neue
+    # zentrale Kommando gleichen Namens installiert werden kann.
+    if [[ -d "$OLD_HELPER_DIR" ]]; then
+        rm -f -- "$OLD_HELPER_DIR/common.sh"
+        rmdir -- "$OLD_HELPER_DIR"
+    fi
+
+    install -m 0755 "$tmpdir/source/bin/lxc-btrfs-migrate" "$COMMAND_PATH"
+
+    echo
+    echo "Installation abgeschlossen."
+    echo "Kommando:  $COMMAND_PATH"
+    echo "Programme: $INSTALL_DIR"
+    echo
+    "$COMMAND_PATH" help
+}
+### END main ###
+
+main "$@"
