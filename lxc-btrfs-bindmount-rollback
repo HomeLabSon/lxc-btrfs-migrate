@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source /usr/local/sbin/lxc-btrfs-migrate/common.sh
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID> <MP-ID>"
+    echo "Beispiel: $0 119 mp0"
+    exit 1
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $# -eq 2 ]] || usage
+
+    VMID="$1"
+    MPID="$2"
+
+    [[ "$VMID" =~ ^[0-9]+$ ]] || usage
+    [[ "$MPID" =~ ^mp[0-9]+$ ]] || usage
+    [[ $EUID -eq 0 ]] || fail "Als root ausführen."
+
+    require_commands pct findmnt
+
+    STATE_FILE="/var/backup/lxc-migration/${VMID}-${MPID}.conf"
+
+    [[ -f "$STATE_FILE" ]] ||
+        fail "Zustandsdatei nicht gefunden: $STATE_FILE"
+
+    [[ "$(stat -c '%a' "$STATE_FILE")" == "600" ]] ||
+        fail "Zustandsdatei hat nicht die erwarteten Rechte 0600."
+
+    # Zustandsdatei wurde vom Migrationsskript root-only erstellt.
+    source "$STATE_FILE"
+
+    [[ "$VMID" == "$1" && "$MPID" == "$2" ]] ||
+        fail "VMID oder MP-ID in Zustandsdatei stimmen nicht."
+
+    [[ -n "$OLD_MP" ]] || fail "Ursprüngliche Mount-Konfiguration fehlt."
+    [[ -n "$MOUNTPOINT" ]] || fail "Mountpoint fehlt."
+    [[ -n "$TARGET_VOLID" ]] ||
+        fail "Ziel-Volume fehlt. Migration wurde vermutlich nicht bis zur Zielzuweisung ausgeführt."
+
+    start_migration_log "$LOG_FILE"
+}
+### END validate_arguments ###
+
+### BEGIN read_current_mount ###
+read_current_mount() {
+    CURRENT_MP="$(pct config "$VMID" | sed -n "s/^${MPID}: //p")"
+
+    [[ -n "$CURRENT_MP" ]] ||
+        fail "$MPID ist aktuell nicht konfiguriert."
+
+    if [[ "$CURRENT_MP" == "$OLD_MP" ]]; then
+        echo "Ursprüngliche Mount-Konfiguration ist bereits aktiv."
+        return 0
+    fi
+
+    CURRENT_VOLID="${CURRENT_MP%%,*}"
+
+    [[ "$CURRENT_VOLID" == "$TARGET_VOLID" ]] ||
+        fail "Aktuelles Volume ist weder das gesicherte Quell- noch das Ziel-Volume."
+
+    [[ ",$CURRENT_MP," == *",mp=$MOUNTPOINT,"* ]] ||
+        fail "Aktueller Mountpoint stimmt nicht mit der Zustandsdatei überein."
+}
+### END read_current_mount ###
+
+### BEGIN restore_old_mount ###
+restore_old_mount() {
+    local status
+
+    status="$(pct status "$VMID")"
+
+    if [[ "$status" == *"status: running"* ]]; then
+        log_message "Stoppe CT $VMID"
+        pct stop "$VMID" || fail "CT konnte nicht gestoppt werden."
+    fi
+
+    [[ "$(pct status "$VMID")" == *"status: stopped"* ]] ||
+        fail "CT ist nicht gestoppt."
+
+    log_message "Stelle ursprünglichen Mount wieder her: $OLD_MP"
+
+    pct set "$VMID" "--${MPID}" "$OLD_MP" ||
+        fail "Ursprüngliche Mount-Konfiguration konnte nicht wiederhergestellt werden."
+
+    CURRENT_MP="$(pct config "$VMID" | sed -n "s/^${MPID}: //p")"
+
+    [[ "$CURRENT_MP" == "$OLD_MP" ]] ||
+        fail "Wiederhergestellte Mount-Konfiguration stimmt nicht."
+
+    log_message "Starte CT $VMID"
+    pct start "$VMID" || fail "CT konnte nach Rollback nicht gestartet werden."
+}
+### END restore_old_mount ###
+
+### BEGIN verify_rollback ###
+verify_rollback() {
+    echo
+    echo "========== Kontrolle =========="
+
+    pct status "$VMID"
+    pct config "$VMID" | grep "^${MPID}:"
+    pct exec "$VMID" -- findmnt "$MOUNTPOINT"
+    pct exec "$VMID" -- ls -lan "$MOUNTPOINT"
+
+    log_message "Rollback von CT $VMID $MPID abgeschlossen."
+
+    echo
+    echo "Ursprüngliche Quelle: $SOURCE"
+    echo "Ziel-Volume bleibt erhalten: $TARGET_VOLID"
+    echo "Zustandsdatei: $STATE_FILE"
+    echo "Protokoll: $LOG_FILE"
+}
+### END verify_rollback ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+
+    log_message "Rollback für CT $VMID, Mount $MPID"
+    read_current_mount
+
+    if [[ "$CURRENT_MP" != "$OLD_MP" ]]; then
+        restore_old_mount
+    fi
+
+    verify_rollback
+}
+### END main ###
+
+main "$@"

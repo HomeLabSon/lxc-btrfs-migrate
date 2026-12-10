@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+STATE_DIR=/var/backup/lxc-migration
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID> <MP-ID>"
+    echo "Beispiel: $0 119 mp0"
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $# -eq 2 ]] || { usage; exit 1; }
+
+    VMID="$1"
+    MPID="$2"
+
+    [[ "$VMID" =~ ^[0-9]+$ ]] || {
+        echo "FEHLER: Ungültige VMID."
+        exit 1
+    }
+
+    [[ "$MPID" =~ ^mp[0-9]+$ ]] || {
+        echo "FEHLER: Ungültige Mount-ID."
+        exit 1
+    }
+
+    STATE_FILE="${STATE_DIR}/${VMID}-${MPID}.conf"
+    [[ -f "$STATE_FILE" ]] || {
+        echo "FEHLER: Zustandsdatei nicht gefunden: $STATE_FILE"
+        exit 1
+    }
+
+    [[ "$(stat -c '%U:%a' "$STATE_FILE")" == "root:600" ]] || {
+        echo "FEHLER: Zustandsdatei muss root gehören und Modus 0600 haben."
+        exit 1
+    }
+
+    # Die Zustandsdatei wurde vom Migrationsskript mit printf %q erzeugt.
+    source "$STATE_FILE"
+
+    [[ "${VMID:-}" == "$1" && "${MPID:-}" == "$2" ]] || {
+        echo "FEHLER: VMID oder Mount-ID in Zustandsdatei stimmt nicht."
+        exit 1
+    }
+
+    [[ -n "${SOURCE:-}" && "$SOURCE" == /* ]] || {
+        echo "FEHLER: Ungültige ursprüngliche Quelle."
+        exit 1
+    }
+
+    [[ "${TARGET_VOLID:-}" =~ ^[A-Za-z0-9_-]+:[0-9]+/vm-[0-9]+-disk-[0-9]+\.subvol$ ]] || {
+        echo "FEHLER: Ungültiges Ziel-Volume."
+        exit 1
+    }
+
+    [[ "${LOG_FILE:-}" == "${STATE_DIR}/${VMID}-${MPID}.log" ]] || {
+        echo "FEHLER: Ungültiger Log-Pfad."
+        exit 1
+    }
+
+    CONFIG="/etc/pve/lxc/${VMID}.conf"
+    [[ -f "$CONFIG" ]] || {
+        echo "FEHLER: CT-Konfiguration nicht gefunden: $CONFIG"
+        exit 1
+    }
+}
+### END validate_arguments ###
+
+### BEGIN inspect_references ###
+inspect_references() {
+    local conf
+
+    SOURCE_CURRENT=0
+    TARGET_CURRENT=0
+    SOURCE_OTHER=0
+    TARGET_OTHER=0
+
+    for conf in /etc/pve/lxc/*.conf; do
+        [[ -f "$conf" ]] || continue
+
+        if grep -Fq -- "$SOURCE" "$conf"; then
+            if [[ "$conf" == "$CONFIG" ]]; then
+                SOURCE_CURRENT=1
+            else
+                SOURCE_OTHER=1
+            fi
+        fi
+
+        if grep -Fq -- "$TARGET_VOLID" "$conf"; then
+            if [[ "$conf" == "$CONFIG" ]]; then
+                TARGET_CURRENT=1
+            else
+                TARGET_OTHER=1
+            fi
+        fi
+    done
+
+    if (( SOURCE_OTHER || TARGET_OTHER )); then
+        echo "FEHLER: Ein Volume wird auch von einer anderen CT-Konfiguration referenziert."
+        (( SOURCE_OTHER )) && echo "Weitere Referenz auf Quelle: $SOURCE"
+        (( TARGET_OTHER )) && echo "Weitere Referenz auf Ziel: $TARGET_VOLID"
+        exit 1
+    fi
+
+    if (( SOURCE_CURRENT == TARGET_CURRENT )); then
+        echo "FEHLER: Aktive Konfiguration ist nicht eindeutig."
+        echo "Quelle referenziert: $SOURCE_CURRENT"
+        echo "Ziel referenziert:   $TARGET_CURRENT"
+        exit 1
+    fi
+}
+### END inspect_references ###
+
+### BEGIN confirm_cleanup ###
+confirm_cleanup() {
+    echo
+    echo "========== Cleanup CT ${VMID}, ${MPID} =========="
+    echo "Aktuelle Konfiguration:"
+    grep -E "^${MPID}:" "$CONFIG" || true
+    echo
+
+    if (( SOURCE_CURRENT )); then
+        ACTION="Proxmox-Volume löschen"
+        DELETE_TARGET=1
+        echo "Aktiv:      ursprüngliche Quelle"
+        echo "Wird gelöscht: $TARGET_VOLID"
+    else
+        ACTION="ursprüngliches Btrfs-Subvolume löschen"
+        DELETE_TARGET=0
+        echo "Aktiv:      neues Proxmox-Volume"
+        echo "Wird gelöscht: $SOURCE"
+    fi
+
+    echo
+    echo "Zusätzlich werden entfernt:"
+    echo "  $STATE_FILE"
+    echo "  $LOG_FILE"
+    echo
+    echo "WARNUNG: Danach ist kein Rollback mit diesem Skript mehr möglich!"
+    echo
+
+    local answer
+    read -r -p "Zum endgültigen Löschen LOESCHEN eingeben: " answer </dev/tty
+
+    [[ "$answer" == "LOESCHEN" ]] || {
+        echo "Abgebrochen. Es wurde nichts gelöscht."
+        exit 0
+    }
+}
+### END confirm_cleanup ###
+
+### BEGIN delete_unused_volume ###
+delete_unused_volume() {
+    if (( DELETE_TARGET )); then
+        echo
+        echo "========== Proxmox-Volume löschen =========="
+        echo "pvesm free $TARGET_VOLID"
+        pvesm free "$TARGET_VOLID"
+    else
+        echo
+        echo "========== Ursprüngliches Subvolume löschen =========="
+
+        [[ -d "$SOURCE" && ! -L "$SOURCE" ]] || {
+            echo "FEHLER: Quelle fehlt oder ist kein echtes Verzeichnis: $SOURCE"
+            exit 1
+        }
+
+        [[ "$(realpath -e "$SOURCE")" == "$SOURCE" ]] || {
+            echo "FEHLER: Quellpfad ist nicht kanonisch."
+            exit 1
+        }
+
+        if findmnt -rn -M "$SOURCE" >/dev/null 2>&1; then
+            echo "FEHLER: Quelle ist noch ein eigener Mountpoint."
+            exit 1
+        fi
+
+        btrfs subvolume show "$SOURCE" >/dev/null || {
+            echo "FEHLER: Quelle ist kein Btrfs-Subvolume."
+            exit 1
+        }
+
+        btrfs subvolume delete "$SOURCE"
+    fi
+}
+### END delete_unused_volume ###
+
+### BEGIN remove_state ###
+remove_state() {
+    echo
+    echo "========== Zustandsdatei und Protokoll entfernen =========="
+
+    rm -f -- "$STATE_FILE" "$LOG_FILE"
+
+    echo "Entfernt:"
+    echo "  $STATE_FILE"
+    echo "  $LOG_FILE"
+}
+### END remove_state ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+    inspect_references
+    confirm_cleanup
+    delete_unused_volume
+    remove_state
+
+    echo
+    echo "Cleanup abgeschlossen."
+    echo "Rollback für CT $VMID, Mount $MPID ist nicht mehr möglich."
+}
+### END main ###
+
+main "$@"

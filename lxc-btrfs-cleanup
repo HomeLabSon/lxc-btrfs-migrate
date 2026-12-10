@@ -1,0 +1,497 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+STATE_DIR=/var/backup/lxc-migration
+
+declare -a PLAN_STATE=()
+declare -a PLAN_VOLID=()
+declare -a PLAN_UNUSED=()
+declare -a PLAN_DESCRIPTION=()
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID>"
+    echo "Beispiel: $0 114"
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $EUID -eq 0 ]] || {
+        echo "FEHLER: Root-Rechte erforderlich."
+        exit 1
+    }
+
+    [[ $# -eq 1 ]] || {
+        usage
+        exit 1
+    }
+
+    VMID="$1"
+
+    [[ "$VMID" =~ ^[0-9]+$ ]] || {
+        echo "FEHLER: Ungültige VMID."
+        exit 1
+    }
+
+    CONFIG="/etc/pve/lxc/${VMID}.conf"
+
+    [[ -f "$CONFIG" ]] || {
+        echo "FEHLER: CT-Konfiguration nicht gefunden: $CONFIG"
+        exit 1
+    }
+}
+### END validate_arguments ###
+
+### BEGIN read_state ###
+read_state() {
+    local file="$1"
+
+    [[ -f "$file" ]] || {
+        echo "FEHLER: Zustandsdatei fehlt: $file"
+        exit 1
+    }
+
+    [[ "$(stat -c '%U:%a' "$file")" == "root:600" ]] || {
+        echo "FEHLER: Zustandsdatei muss root gehören und Modus 0600 haben: $file"
+        exit 1
+    }
+
+    unset VMID MPID OLD_ROOTFS OLD_VOLUME SOURCE TARGET_VOLID LOG_FILE
+    unset MOUNTPOINT OLD_MP OLD_OPTIONS STORAGE
+
+    # Unterstützt auch ältere Zustandsdateien mit literalen \n.
+    source <(sed 's/\\n/\n/g' "$file")
+
+    [[ "${VMID:-}" == "$1" ]] && [[ "$VMID" == "$2" ]] 2>/dev/null || true
+}
+### END read_state ###
+
+### BEGIN get_config_value ###
+get_config_value() {
+    local key="$1"
+
+    awk -v key="$key" '
+        $1 == key ":" {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            print
+            exit
+        }
+    ' <<< "$CONFIG_DATA"
+}
+### END get_config_value ###
+
+### BEGIN find_unused_key ###
+find_unused_key() {
+    local volid="$1"
+
+    awk -v volid="$volid" '
+        $1 ~ /^unused[0-9]+:$/ {
+            value=$2
+            sub(/,.*/, "", value)
+
+            if (value == volid) {
+                sub(/:$/, "", $1)
+                print $1
+                exit
+            }
+        }
+    ' <<< "$CONFIG_DATA"
+}
+### END find_unused_key ###
+
+### BEGIN find_unused_path ###
+find_unused_path() {
+    local wanted_path="$1"
+    local key volid path
+
+    while read -r key volid; do
+        [[ -n "$volid" ]] || continue
+
+        volid="${volid%%,*}"
+
+        path="$(pvesm path "$volid" 2>/dev/null)" || continue
+
+        if [[ "$path" == "$wanted_path" ]]; then
+            echo "${key%:}"
+            return 0
+        fi
+    done < <(
+        awk '$1 ~ /^unused[0-9]+:$/ {print $1, $2}' <<< "$CONFIG_DATA"
+    )
+
+    return 1
+}
+### END find_unused_path ###
+
+### BEGIN volume_exists ###
+volume_exists() {
+    local volid="$1"
+    local storage="${volid%%:*}"
+
+    pvesm list "$storage" --vmid "$VMID" |
+        awk -v volid="$volid" '$1 == volid {found=1} END {exit !found}'
+}
+### END volume_exists ###
+
+### BEGIN active_reference_exists ###
+active_reference_exists() {
+    local volid="$1"
+    local conf
+
+    for conf in /etc/pve/lxc/*.conf; do
+        [[ -f "$conf" ]] || continue
+
+        if awk -v wanted="$volid" '
+            $1 ~ /^(rootfs|mp[0-9]+):$/ {
+                value=$2
+                sub(/,.*/, "", value)
+
+                if (value == wanted) {
+                    found=1
+                }
+            }
+            END {exit !found}
+        ' "$conf"; then
+            echo "$conf"
+            return 0
+        fi
+    done
+
+    return 1
+}
+### END active_reference_exists ###
+
+### BEGIN add_plan ###
+add_plan() {
+    local state="$1"
+    local volid="$2"
+    local unused="$3"
+    local description="$4"
+
+    local reference
+
+    if reference="$(active_reference_exists "$volid")"; then
+        echo "FEHLER: Volume wird aktiv referenziert: $volid"
+        echo "Referenz: $reference"
+        echo "HINWEIS: Snapshots beachten – diese können alte Volumes weiterhin referenzieren."
+        exit 1
+    fi
+
+    PLAN_STATE+=("$state")
+    PLAN_VOLID+=("$volid")
+    PLAN_UNUSED+=("$unused")
+    PLAN_DESCRIPTION+=("$description")
+}
+### END add_plan ###
+
+### BEGIN inspect_rootfs ###
+inspect_rootfs() {
+    local state="$1"
+    local active old target unused
+
+    read_state "$state" "$VMID"
+
+    [[ "${VMID:-}" == "$2" ]] || {
+        echo "FEHLER: VMID in Zustandsdatei stimmt nicht."
+        exit 1
+    }
+
+    [[ "${OLD_VOLUME:-}" =~ ^[A-Za-z0-9_-]+:[0-9]+/vm-[0-9]+-disk-[0-9]+\.raw$ ]] || {
+        echo "FEHLER: Ungültiges altes Rootfs: ${OLD_VOLUME:-fehlt}"
+        exit 1
+    }
+
+    [[ "${TARGET_VOLID:-}" =~ ^[A-Za-z0-9_-]+:[0-9]+/vm-[0-9]+-disk-[0-9]+\.subvol$ ]] || {
+        echo "FEHLER: Ungültiges Ziel-Volume."
+        exit 1
+    }
+
+    [[ "${LOG_FILE:-}" == "${STATE_DIR}/${VMID}-rootfs.log" ]] || {
+        echo "FEHLER: Ungültiger Log-Pfad."
+        exit 1
+    }
+
+    active="$(get_config_value rootfs)"
+    active="${active%%,*}"
+    old="${OLD_VOLUME}"
+    target="${TARGET_VOLID}"
+
+    if [[ "$active" == "$target" ]]; then
+        unused="$(find_unused_key "$old" || true)"
+        add_plan "$state" "$old" "$unused" "Altes Rootfs"
+    elif [[ "$active" == "$old" ]]; then
+        unused="$(find_unused_key "$target" || true)"
+
+        [[ -n "$unused" ]] || {
+            echo "FEHLER: Altes Ziel-Rootfs ist nicht als unused markiert: $target"
+            exit 1
+        }
+
+        add_plan "$state" "$target" "$unused" "Nicht übernommenes Ziel-Rootfs"
+    else
+        echo "FEHLER: Aktives Rootfs entspricht weder Quelle noch Ziel."
+        echo "Aktiv:  $active"
+        echo "Quelle: $old"
+        echo "Ziel:   $target"
+        exit 1
+    fi
+}
+### END inspect_rootfs ###
+
+### BEGIN inspect_bindmount ###
+inspect_bindmount() {
+    local state="$1"
+    local active target_path obsolete unused
+
+    read_state "$state" "$VMID"
+
+    [[ "${VMID:-}" == "$2" ]] || {
+        echo "FEHLER: VMID in Zustandsdatei stimmt nicht."
+        exit 1
+    }
+
+    [[ "${MPID:-}" =~ ^mp[0-9]+$ ]] || {
+        echo "FEHLER: Ungültige MP-ID."
+        exit 1
+    }
+
+    [[ "${SOURCE:-}" == /* ]] || {
+        echo "FEHLER: Ungültiger ursprünglicher Quellpfad."
+        exit 1
+    }
+
+    [[ "${TARGET_VOLID:-}" =~ ^[A-Za-z0-9_-]+:[0-9]+/vm-[0-9]+-disk-[0-9]+\.subvol$ ]] || {
+        echo "FEHLER: Ungültiges Ziel-Volume."
+        exit 1
+    }
+
+    [[ "${LOG_FILE:-}" == "${STATE_DIR}/${VMID}-${MPID}.log" ]] || {
+        echo "FEHLER: Ungültiger Log-Pfad."
+        exit 1
+    }
+
+    active="$(get_config_value "$MPID")"
+    active="${active%%,*}"
+
+    target_path="$(pvesm path "$TARGET_VOLID")"
+
+    if [[ "$active" == "$SOURCE" ]]; then
+        obsolete="$TARGET_VOLID"
+        unused="$(find_unused_key "$obsolete" || true)"
+
+        [[ -n "$unused" ]] || {
+            echo "FEHLER: Ziel-Volume ist nicht als unused markiert: $obsolete"
+            exit 1
+        }
+
+        add_plan "$state" "$obsolete" "$unused" "Nicht übernommenes Bind-Mount-Ziel"
+
+    elif [[ "$active" == "$target_path" || "$active" == "$TARGET_VOLID" ]]; then
+        unused="$(find_unused_path "$SOURCE" || true)"
+
+        [[ -n "$unused" ]] || {
+            echo "FEHLER: Ursprüngliche Quelle ist nicht als unused markiert: $SOURCE"
+            exit 1
+        }
+
+        obsolete="$(
+            awk -v key="${unused}:" '$1 == key {print $2; exit}' <<< "$CONFIG_DATA"
+        )"
+        obsolete="${obsolete%%,*}"
+
+        [[ -n "$obsolete" ]] || {
+            echo "FEHLER: Zugehöriges unused-Volume nicht gefunden."
+            exit 1
+        }
+
+        add_plan "$state" "$obsolete" "$unused" "Ursprüngliches Bind-Mount-Volume"
+
+    else
+        echo "FEHLER: Aktiver Mount entspricht weder Quelle noch Ziel."
+        echo "Aktiv:  $active"
+        echo "Quelle: $SOURCE"
+        echo "Ziel:   $target_path"
+        exit 1
+    fi
+}
+### END inspect_bindmount ###
+
+### BEGIN inspect_states ###
+inspect_states() {
+    local state
+    local -a states=()
+
+    CONFIG_DATA="$(pct config "$VMID")"
+
+    [[ -f "$STATE_DIR/${VMID}-rootfs.conf" ]] &&
+        states+=("$STATE_DIR/${VMID}-rootfs.conf")
+
+    for state in "$STATE_DIR/${VMID}-mp"*.conf; do
+        [[ -f "$state" ]] && states+=("$state")
+    done
+
+    ((${#states[@]} > 0)) || {
+        echo "Keine Migrationszustände für CT $VMID gefunden."
+        exit 0
+    }
+
+    for state in "${states[@]}"; do
+        case "$state" in
+            *-rootfs.conf)
+                inspect_rootfs "$state" "$VMID"
+                ;;
+            *-mp*.conf)
+                inspect_bindmount "$state" "$VMID"
+                ;;
+        esac
+    done
+}
+### END inspect_states ###
+
+### BEGIN confirm_cleanup ###
+confirm_cleanup() {
+    echo
+    echo "========== Cleanup CT $VMID =========="
+    echo
+    echo "Folgende Volumes werden gelöscht:"
+
+    for i in "${!PLAN_VOLID[@]}"; do
+        echo
+        echo "  ${PLAN_DESCRIPTION[$i]}"
+        echo "  Volume: ${PLAN_VOLID[$i]}"
+
+        if [[ -n "${PLAN_UNUSED[$i]}" ]]; then
+            echo "  Proxmox-Eintrag: ${PLAN_UNUSED[$i]}"
+        else
+            echo "  Proxmox-Eintrag: keiner"
+        fi
+
+        echo "  Zustand: ${PLAN_STATE[$i]}"
+    done
+
+    echo
+    echo "Anschließend werden die zugehörigen Zustandsdateien und Logs entfernt."
+    echo
+    echo "WARNUNG: Danach ist kein Rollback mehr möglich!"
+    echo
+
+    local answer
+    read -r -p "Zum endgültigen Löschen LOESCHEN eingeben: " answer </dev/tty
+
+    [[ "$answer" == "LOESCHEN" ]] || {
+        echo "Abgebrochen. Es wurde nichts gelöscht."
+        exit 0
+    }
+}
+### END confirm_cleanup ###
+
+### BEGIN delete_volume ###
+delete_volume() {
+    local volid="$1"
+    local unused="$2"
+    local current
+
+    echo
+    echo "========== Volume freigeben: $volid =========="
+
+    if [[ -n "$unused" ]]; then
+        if volume_exists "$volid"; then
+            echo "Löschen über Proxmox: pct set $VMID --delete $unused"
+            pct set "$VMID" --delete "$unused"
+        else
+            echo "Volume bereits gelöscht. Entferne nur den verwaisten Eintrag $unused."
+
+            current="$(
+                pct config "$VMID" |
+                awk -v key="$unused:" '$1 == key {
+                    value=$2
+                    sub(/,.*/, "", value)
+                    print value
+                    exit
+                }'
+            )"
+
+            [[ "$current" == "$volid" ]] || {
+                echo "FEHLER: $unused verweist nicht mehr auf $volid."
+                exit 1
+            }
+
+            python3 - "$CONFIG" "$unused" "$volid" <<'PYREMOVE'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+unused = sys.argv[2]
+volid = sys.argv[3]
+
+lines = path.read_text().splitlines(keepends=True)
+matches = []
+
+for index, line in enumerate(lines):
+    key, separator, value = line.partition(":")
+    if separator and key == unused:
+        if value.strip().split(",", 1)[0] == volid:
+            matches.append(index)
+
+if len(matches) != 1:
+    raise SystemExit(
+        f"FEHLER: Erwartete genau eine passende Zeile, gefunden: {len(matches)}"
+    )
+
+del lines[matches[0]]
+path.write_text("".join(lines))
+PYREMOVE
+        fi
+    else
+        if volume_exists "$volid"; then
+            echo "Löschen über pvesm free: $volid"
+            pvesm free "$volid"
+        else
+            echo "Volume ist bereits nicht mehr vorhanden."
+        fi
+    fi
+}
+### END delete_volume ###
+
+### BEGIN remove_state ###
+remove_state() {
+    local state="$1"
+    local log
+
+    log="${state%.conf}.log"
+
+    echo
+    echo "========== Zustandsdateien entfernen =========="
+
+    rm -f -- "$state" "$log"
+
+    echo "Entfernt: $state"
+    echo "Entfernt: $log"
+}
+### END remove_state ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+    inspect_states
+
+    ((${#PLAN_VOLID[@]} > 0)) || {
+        echo "Keine aufzuräumenden Volumes gefunden."
+        exit 0
+    }
+
+    confirm_cleanup
+
+    for i in "${!PLAN_VOLID[@]}"; do
+        delete_volume "${PLAN_VOLID[$i]}" "${PLAN_UNUSED[$i]}"
+        remove_state "${PLAN_STATE[$i]}"
+    done
+
+    echo
+    echo "Cleanup für CT $VMID abgeschlossen."
+    echo "Rollback der aufgeräumten Migrationen ist nicht mehr möglich."
+}
+### END main ###
+
+main "$@"

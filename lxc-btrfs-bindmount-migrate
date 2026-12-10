@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source /usr/local/sbin/lxc-btrfs-migrate/common.sh
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID> <MP-ID> <ZIEL-STORAGE>"
+    echo "Beispiel: $0 119 mp0 nvme_storage"
+    exit 1
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $# -eq 3 ]] || usage
+
+    VMID="$1"
+    MPID="$2"
+    STORAGE="$3"
+
+    [[ "$VMID" =~ ^[0-9]+$ ]] || usage
+    [[ "$MPID" =~ ^mp[0-9]+$ ]] || usage
+    [[ "$STORAGE" =~ ^[a-zA-Z0-9_-]+$ ]] || usage
+    [[ $EUID -eq 0 ]] || fail "Als root ausführen."
+
+    require_commands pct pvesm rsync btrfs findmnt
+
+    CFG="/etc/pve/lxc/${VMID}.conf"
+    [[ -f "$CFG" ]] || fail "CT-Konfiguration nicht gefunden: $CFG"
+}
+### END validate_arguments ###
+
+### BEGIN read_mount_config ###
+read_mount_config() {
+    local status option
+
+    status="$(pct status "$VMID")"
+    [[ "$status" == *"status: running"* ]] ||
+        fail "CT $VMID muss laufen."
+
+    OLD_MP="$(pct config "$VMID" | sed -n "s/^${MPID}: //p")"
+    [[ -n "$OLD_MP" ]] || fail "$MPID ist nicht konfiguriert."
+    [[ "$OLD_MP" == /*,* ]] ||
+        fail "$MPID muss einen absoluten Host-Pfad als Quelle verwenden."
+
+    SOURCE="${OLD_MP%%,*}"
+    OPTIONS="${OLD_MP#*,}"
+
+    [[ -d "$SOURCE" ]] || fail "Quellverzeichnis fehlt: $SOURCE"
+
+    MOUNTPOINT=""
+    IFS=',' read -ra OPTION_ARRAY <<< "$OPTIONS"
+
+    for option in "${OPTION_ARRAY[@]}"; do
+        if [[ "$option" == mp=* ]]; then
+            MOUNTPOINT="${option#mp=}"
+            break
+        fi
+    done
+
+    [[ -n "$MOUNTPOINT" ]] || fail "Mountpoint-Option mp= fehlt."
+}
+### END read_mount_config ###
+
+### BEGIN set_backup_option ###
+set_backup_option() {
+    if [[ "$OPTIONS" == *",backup="* || "$OPTIONS" == backup=* ]]; then
+        NEW_OPTIONS="$(sed -E 's/(^|,)backup=[^,]*/\1backup=1/' <<< "$OPTIONS")"
+    else
+        NEW_OPTIONS="${OPTIONS},backup=1"
+    fi
+}
+### END set_backup_option ###
+
+### BEGIN verify_new_mount ###
+verify_new_mount() {
+    local current_mp current_volid
+
+    current_mp="$(pct config "$VMID" | sed -n "s/^${MPID}: //p")"
+    current_volid="${current_mp%%,*}"
+
+    [[ "$current_volid" == "$TARGET_VOLID" ]] ||
+        fail "Neues Mount-Volume stimmt nicht."
+
+    [[ ",$current_mp," == *",mp=$MOUNTPOINT,"* ]] ||
+        fail "Neuer Mountpoint stimmt nicht."
+
+    [[ ",$current_mp," == *",backup=1,"* ]] ||
+        fail "backup=1 fehlt in der neuen Mount-Konfiguration."
+}
+### END verify_new_mount ###
+
+### BEGIN restore_old_mount ###
+restore_old_mount() {
+    echo "Start fehlgeschlagen. Stelle alten Mount wieder her ..." >&2
+
+    if pct set "$VMID" "--${MPID}" "$OLD_MP" &&
+       [[ "$(pct config "$VMID" | sed -n "s/^${MPID}: //p")" == "$OLD_MP" ]]; then
+        if pct start "$VMID"; then
+            fail "Neuer Mount konnte nicht gestartet werden. Alter Mount wiederhergestellt und CT gestartet."
+        fi
+    fi
+
+    fail "Start und/oder Rollback fehlgeschlagen. Konfiguration manuell prüfen."
+}
+### END restore_old_mount ###
+
+### BEGIN save_bindmount_state ###
+save_bindmount_state() {
+    local tmp
+
+    mkdir -p "$STATE_DIR" ||
+        fail "Zustandsverzeichnis konnte nicht angelegt werden."
+
+    tmp="${STATE_FILE}.tmp.$$"
+
+    {
+        printf 'VMID=%q\n' "$VMID"
+        printf 'MPID=%q\n' "$MPID"
+        printf 'OLD_MP=%q\n' "$OLD_MP"
+        printf 'SOURCE=%q\n' "$SOURCE"
+        printf 'MOUNTPOINT=%q\n' "$MOUNTPOINT"
+        printf 'OLD_OPTIONS=%q\n' "$OPTIONS"
+        printf 'STORAGE=%q\n' "$STORAGE"
+        printf 'TARGET_VOLID=%q\n' "$TARGET_VOLID"
+        printf 'LOG_FILE=%q\n' "$LOG_FILE"
+    } > "$tmp" || fail "Zustandsdatei konnte nicht geschrieben werden."
+
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$STATE_FILE" ||
+        fail "Zustandsdatei konnte nicht übernommen werden."
+
+    echo "Zustandsdatei: $STATE_FILE"
+}
+### END save_bindmount_state ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+
+    STATE_DIR=/var/backup/lxc-migration
+    STATE_FILE="${STATE_DIR}/${VMID}-${MPID}.conf"
+    LOG_FILE="${STATE_DIR}/${VMID}-${MPID}.log"
+
+    start_migration_log "$LOG_FILE"
+    log_message "Prüfe Bind-Mount-Konfiguration $MPID für CT $VMID"
+
+    read_mount_config
+    set_backup_option
+
+    echo "CT:           $VMID"
+    echo "Mount-ID:     $MPID"
+    echo "Quelle:       $SOURCE"
+    echo "Mountpoint:   $MOUNTPOINT"
+    echo "Ziel-Storage: $STORAGE"
+    echo "Optionen:     $NEW_OPTIONS"
+
+    read -r -p "Migration durchführen? [ja/NEIN] " ANSWER </dev/tty
+    [[ "$ANSWER" == "ja" ]] || exit 0
+
+    TARGET_VOLID=""
+    log_message "Sichere Ausgangszustand"
+    save_bindmount_state
+
+    echo
+    echo "========== Ziel-Subvolume anlegen =========="
+    log_message "Lege Ziel-Subvolume an"
+    create_target_subvolume "$STORAGE" "$VMID"
+
+    log_message "Aktualisiere Zustandsdatei mit Ziel-Volume"
+    save_bindmount_state
+
+    echo
+    echo "========== CT stoppen =========="
+    log_message "Stoppe CT $VMID"
+    pct stop "$VMID" || fail "CT konnte nicht gestoppt werden."
+
+    [[ "$(pct status "$VMID")" == *"status: stopped"* ]] ||
+        fail "CT ist nicht gestoppt."
+
+    echo
+    echo "========== Daten kopieren und prüfen =========="
+    log_message "Kopiere und verifiziere Bind-Mount-Daten"
+    copy_and_verify "$SOURCE" "$TARGET"
+
+    echo
+    echo "========== Konfiguration sichern =========="
+    log_message "Sichere CT-Konfiguration"
+    backup_config "$CFG" "$VMID" "btrfs-bindmount"
+
+    NEW_MP="${TARGET_VOLID},${NEW_OPTIONS}"
+
+    echo
+    echo "========== Bind-Mount umstellen =========="
+    log_message "Stelle $MPID auf $TARGET_VOLID um"
+    pct set "$VMID" "--${MPID}" "$NEW_MP" ||
+        fail "Mount-Konfiguration konnte nicht umgestellt werden."
+
+    verify_new_mount
+
+    echo
+    echo "========== CT starten =========="
+    log_message "Starte CT $VMID"
+    pct start "$VMID" || restore_old_mount
+
+    echo
+    echo "========== Kontrolle =========="
+    pct status "$VMID"
+    pct config "$VMID" | grep "^${MPID}:"
+    pct exec "$VMID" -- findmnt "$MOUNTPOINT"
+    pct exec "$VMID" -- ls -lan "$MOUNTPOINT"
+    btrfs subvolume show "$TARGET"
+
+    echo
+    log_message "Migration von CT $VMID abgeschlossen"
+    echo "Migration von CT $VMID abgeschlossen."
+    echo "Alte Quelle bleibt erhalten: $SOURCE"
+    echo "Neues Volume: $TARGET_VOLID"
+    echo "Konfigurationssicherung: $BACKUP"
+}
+### END main ###
+
+main "$@"

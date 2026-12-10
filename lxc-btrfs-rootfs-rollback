@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID>"
+    echo "Beispiel: $0 119"
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $# -eq 1 ]] || { usage; exit 1; }
+
+    VMID="$1"
+    [[ "$VMID" =~ ^[0-9]+$ ]] || { usage; exit 1; }
+
+    STATE_FILE="/var/backup/lxc-migration/${VMID}-rootfs.conf"
+
+    [[ -f "$STATE_FILE" ]] || {
+        echo "FEHLER: Zustandsdatei fehlt: $STATE_FILE"
+        exit 1
+    }
+
+    [[ "$(stat -c '%U:%a' "$STATE_FILE")" == "root:600" ]] || {
+        echo "FEHLER: Zustandsdatei muss root gehören und Modus 0600 haben."
+        exit 1
+    }
+
+    source "$STATE_FILE"
+
+    [[ "$VMID" == "$1" ]] || {
+        echo "FEHLER: VMID stimmt nicht."
+        exit 1
+    }
+
+    [[ -n "${OLD_ROOTFS:-}" && -n "${OLD_VOLUME:-}" ]] || {
+        echo "FEHLER: Alte Rootfs-Angabe fehlt."
+        exit 1
+    }
+
+    [[ "${TARGET_VOLID:-}" =~ ^[A-Za-z0-9_-]+:[0-9]+/vm-[0-9]+-disk-[0-9]+\.subvol$ ]] || {
+        echo "FEHLER: Ziel-Volume fehlt oder ist ungültig."
+        exit 1
+    }
+
+    [[ "${LOG_FILE:-}" == "/var/backup/lxc-migration/${VMID}-rootfs.log" ]] || {
+        echo "FEHLER: Log-Pfad ungültig."
+        exit 1
+    }
+
+    CONFIG="/etc/pve/lxc/${VMID}.conf"
+    [[ -f "$CONFIG" ]] || {
+        echo "FEHLER: CT-Konfiguration fehlt."
+        exit 1
+    }
+}
+### END validate_arguments ###
+
+### BEGIN read_current_rootfs ###
+read_current_rootfs() {
+    CURRENT_ROOTFS="$(pct config "$VMID" | sed -n 's/^rootfs: //p')"
+
+    [[ "$CURRENT_ROOTFS" == "$OLD_ROOTFS" ||
+       "$CURRENT_ROOTFS" == "$TARGET_VOLID" ]] || {
+        echo "FEHLER: Aktuelles Rootfs entspricht weder Quelle noch Ziel."
+        echo "Aktuell: $CURRENT_ROOTFS"
+        echo "Alt:     $OLD_ROOTFS"
+        echo "Ziel:    $TARGET_VOLID"
+        exit 1
+    }
+}
+### END read_current_rootfs ###
+
+### BEGIN restore_old_rootfs ###
+restore_old_rootfs() {
+    local status
+
+    status="$(pct status "$VMID")"
+
+    if [[ "$status" == *"status: running"* ]]; then
+        echo "Stoppe CT $VMID ..."
+        pct stop "$VMID"
+    fi
+
+    if [[ "$CURRENT_ROOTFS" != "$OLD_ROOTFS" ]]; then
+        echo "Stelle ursprüngliches Rootfs wieder her:"
+        echo "$OLD_ROOTFS"
+
+        pct set "$VMID" --rootfs "$OLD_ROOTFS"
+
+        [[ "$(pct config "$VMID" | sed -n 's/^rootfs: //p')" == "$OLD_ROOTFS" ]] || {
+            echo "FEHLER: Wiederherstellung der Rootfs-Konfiguration fehlgeschlagen."
+            exit 1
+        }
+    else
+        echo "Ursprüngliches Rootfs ist bereits aktiv."
+    fi
+
+    echo "Starte CT $VMID ..."
+    pct start "$VMID"
+}
+### END restore_old_rootfs ###
+
+### BEGIN verify_rollback ###
+verify_rollback() {
+    local current
+
+    current="$(pct config "$VMID" | sed -n 's/^rootfs: //p')"
+    [[ "$current" == "$OLD_ROOTFS" ]] || {
+        echo "FEHLER: Rootfs-Prüfung fehlgeschlagen."
+        exit 1
+    }
+
+    pct status "$VMID"
+    pct exec "$VMID" -- findmnt /
+    pct exec "$VMID" -- df -hT /
+
+    echo "Rollback erfolgreich."
+    echo "Altes Rootfs: $OLD_ROOTFS"
+    echo "Ziel-Volume bleibt erhalten: $TARGET_VOLID"
+    echo "Zustandsdatei bleibt erhalten: $STATE_FILE"
+}
+### END verify_rollback ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+
+    start_migration_log "$LOG_FILE"
+    log_message "Rootfs-Rollback für CT $VMID"
+
+    read_current_rootfs
+
+    echo "Aktuell: $CURRENT_ROOTFS"
+    echo "Alt:     $OLD_ROOTFS"
+    echo "Ziel:    $TARGET_VOLID"
+
+    read -r -p "Ursprüngliches Rootfs wiederherstellen? [ja/NEIN] " answer </dev/tty
+    [[ "$answer" == "ja" ]] || {
+        echo "Abgebrochen."
+        exit 0
+    }
+
+    restore_old_rootfs
+    verify_rollback
+
+    log_message "Rootfs-Rollback von CT $VMID abgeschlossen"
+}
+### END main ###
+
+source /usr/local/sbin/lxc-btrfs-migrate/common.sh
+
+main "$@"

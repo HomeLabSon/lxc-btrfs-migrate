@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+DIR=/usr/local/sbin/lxc-btrfs-migrate
+MOUNTED=0
+source "$DIR/common.sh"
+
+### BEGIN usage ###
+usage() {
+    echo "Aufruf: $0 <VMID> <ZIEL-STORAGE>"
+    echo "Beispiel: $0 119 hdd_storage"
+    exit 1
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    [[ $# -eq 2 ]] || usage
+
+    VMID="$1"
+    STORAGE="$2"
+
+    [[ "$VMID" =~ ^[0-9]+$ ]] || usage
+    [[ "$STORAGE" =~ ^[a-zA-Z0-9_-]+$ ]] || usage
+    [[ $EUID -eq 0 ]] || fail "Als root ausführen."
+
+    require_commands pct pvesm rsync btrfs findmnt
+
+    CFG="/etc/pve/lxc/${VMID}.conf"
+    SOURCE="/var/lib/lxc/${VMID}/rootfs"
+    MOUNTED=0
+}
+### END validate_arguments ###
+
+### BEGIN cleanup ###
+cleanup() {
+    if (( MOUNTED )); then
+        echo "Räume Rootfs-Mount auf ..." >&2
+        pct unmount "$VMID" || echo "WARNUNG: pct unmount fehlgeschlagen." >&2
+    fi
+}
+### END cleanup ###
+
+### BEGIN read_rootfs_config ###
+read_rootfs_config() {
+    local status
+
+    [[ -f "$CFG" ]] || fail "CT-Konfiguration nicht gefunden: $CFG"
+
+    status="$(pct status "$VMID")"
+    [[ "$status" == *"status: stopped"* ]] ||
+        fail "CT $VMID muss gestoppt sein."
+
+    OLD_ROOTFS="$(pct config "$VMID" | sed -n 's/^rootfs: //p')"
+    [[ -n "$OLD_ROOTFS" ]] || fail "Rootfs-Eintrag fehlt."
+
+    OLD_VOLUME="${OLD_ROOTFS%%,*}"
+    [[ "$OLD_VOLUME" == *".raw" ]] ||
+        fail "Erwartet wird ein Raw-Rootfs, gefunden: $OLD_ROOTFS"
+}
+### END read_rootfs_config ###
+
+### BEGIN mount_source_rootfs ###
+mount_source_rootfs() {
+    echo
+    echo "========== Altes Rootfs mounten =========="
+
+    pct mount "$VMID" || fail "pct mount fehlgeschlagen."
+    MOUNTED=1
+
+    findmnt "$SOURCE" || fail "Rootfs-Mount nicht gefunden."
+}
+### END mount_source_rootfs ###
+
+### BEGIN unmount_source_rootfs ###
+unmount_source_rootfs() {
+    echo
+    echo "========== Rootfs aushängen =========="
+
+    pct unmount "$VMID" || fail "Rootfs konnte nicht ausgehängt werden."
+    MOUNTED=0
+
+    if findmnt -rn -M "$SOURCE" >/dev/null; then
+        fail "Rootfs ist weiterhin gemountet."
+    fi
+}
+### END unmount_source_rootfs ###
+
+### BEGIN verify_new_rootfs ###
+verify_new_rootfs() {
+    local current_rootfs
+
+    current_rootfs="$(pct config "$VMID" | sed -n 's/^rootfs: //p')"
+    [[ "$current_rootfs" == "$TARGET_VOLID" ]] ||
+        fail "Neue Rootfs-Konfiguration stimmt nicht."
+}
+### END verify_new_rootfs ###
+
+### BEGIN restore_old_rootfs ###
+restore_old_rootfs() {
+    echo "Start fehlgeschlagen. Stelle altes Rootfs wieder her ..." >&2
+
+    if pct set "$VMID" --rootfs "$OLD_ROOTFS" &&
+       [[ "$(pct config "$VMID" | sed -n 's/^rootfs: //p')" == "$OLD_ROOTFS" ]]; then
+        if pct start "$VMID"; then
+            fail "Neues Rootfs konnte nicht gestartet werden. Altes Rootfs wiederhergestellt und CT gestartet."
+        fi
+    fi
+
+    fail "Start und/oder Rollback fehlgeschlagen. Konfiguration manuell prüfen."
+}
+### END restore_old_rootfs ###
+
+### BEGIN save_rootfs_state ###
+save_rootfs_state() {
+    local tmp
+
+    mkdir -p "$STATE_DIR" ||
+        fail "Zustandsverzeichnis konnte nicht angelegt werden."
+
+    tmp="$(mktemp "${STATE_FILE}.XXXXXX")" ||
+        fail "Temporäre Zustandsdatei konnte nicht angelegt werden."
+
+    {
+        printf 'VMID=%q\n' "$VMID"
+        printf 'OLD_ROOTFS=%q\\n' "$OLD_ROOTFS"
+        printf 'OLD_VOLUME=%q\\n' "$OLD_VOLUME"
+        printf 'STORAGE=%q\\n' "$STORAGE"
+        printf 'TARGET_VOLID=%q\\n' "${TARGET_VOLID:-}"
+        printf 'LOG_FILE=%q\\n' "$LOG_FILE"
+    } > "$tmp"
+
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+
+    echo "Zustandsdatei: $STATE_FILE"
+}
+### END save_rootfs_state ###
+
+### BEGIN main ###
+main() {
+    validate_arguments "$@"
+    STATE_DIR="/var/backup/lxc-migration"
+    STATE_FILE="${STATE_DIR}/${VMID}-rootfs.conf"
+    LOG_FILE="${STATE_DIR}/${VMID}-rootfs.log"
+
+    start_migration_log "$LOG_FILE"
+    log_message "Prüfe Rootfs-Konfiguration für CT $VMID"
+    read_rootfs_config
+
+    echo "CT:           $VMID"
+    echo "Altes Rootfs: $OLD_ROOTFS"
+    echo "Ziel-Storage: $STORAGE"
+
+    read -r -p "Migration durchführen? [ja/NEIN] " ANSWER </dev/tty
+    [[ "$ANSWER" == "ja" ]] || exit 0
+
+    TARGET_VOLID=""
+    log_message "Sichere Rootfs-Ausgangszustand"
+    save_rootfs_state
+
+    echo
+    echo "========== Ziel-Subvolume anlegen =========="
+    log_message "Lege Ziel-Subvolume an"
+    create_target_subvolume "$STORAGE" "$VMID"
+
+    log_message "Aktualisiere Zustandsdatei mit Ziel-Volume"
+    save_rootfs_state
+
+    log_message "Mount des alten Rootfs"
+    mount_source_rootfs
+    log_message "Kopiere und verifiziere Rootfs-Daten"
+    copy_and_verify "$SOURCE" "$TARGET"
+    log_message "Hänge altes Rootfs aus"
+    unmount_source_rootfs
+
+    echo
+    echo "========== Konfiguration sichern =========="
+    log_message "Sichere CT-Konfiguration"
+    backup_config "$CFG" "$VMID" "btrfs-rootfs"
+
+    echo
+    echo "========== Rootfs umstellen =========="
+    log_message "Stelle Rootfs auf $TARGET_VOLID um"
+    pct set "$VMID" --rootfs "$TARGET_VOLID" ||
+        fail "Rootfs-Konfiguration konnte nicht umgestellt werden."
+
+    verify_new_rootfs
+
+    echo
+    echo "========== CT starten =========="
+    log_message "Starte CT $VMID"
+    pct start "$VMID" || restore_old_rootfs
+
+    echo
+    echo "========== Kontrolle =========="
+    pct status "$VMID"
+    echo
+    echo "Rootfs auf dem Proxmox-Host:"
+    findmnt -T "$TARGET" || fail "Host-Mount des neuen Rootfs nicht gefunden."
+    btrfs subvolume show "$TARGET" || fail "Btrfs-Subvolume-Prüfung fehlgeschlagen."
+    echo
+    echo "Fehlgeschlagene Dienste im Container:"
+    if pct exec "$VMID" -- sh -c 'command -v systemctl >/dev/null 2>&1'; then
+        pct exec "$VMID" -- systemctl --failed
+    else
+        echo "systemctl im Container nicht installiert – Dienstprüfung übersprungen."
+    fi
+
+    echo
+    log_message "Migration von CT $VMID abgeschlossen"
+    echo "Migration von CT $VMID abgeschlossen."
+    echo "Altes Rootfs bleibt erhalten: $OLD_VOLUME"
+    echo "Neues Rootfs: $TARGET_VOLID"
+    echo "Konfigurationssicherung: $BACKUP"
+}
+### END main ###
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+main "$@"

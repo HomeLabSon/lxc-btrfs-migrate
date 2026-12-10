@@ -1,0 +1,28 @@
+# KI-Erinnerungen und private Notizen
+*memory*
+*Memory*
+*MEMORY*
+*erinnerung*
+*Erinnerung*
+*ERINNERUNG*
+
+# Lokale Infrastruktur- und private Dateien
+*.local
+*.private
+.env
+.env.*
+
+# Sicherungskopien und temporäre Dateien
+*.bak
+*.backup
+*.old
+*.orig
+*~
+*.before-*
+*.before-state
+
+# Editor- und Betriebssystemdateien
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+### BEGIN usage ###
+usage() {
+    cat <<'EOF'
+Verwendung:
+  lxc-btrfs-inventory
+  lxc-btrfs-inventory --all
+  lxc-btrfs-inventory --help
+
+Ohne Parameter: Nur offene Migrationen und Prüfungen.
+--all:          Vollständige Bestandsaufnahme.
+EOF
+}
+### END usage ###
+
+### BEGIN validate_arguments ###
+validate_arguments() {
+    case "${1:-}" in
+        "")
+            SHOW_ALL=0
+            ;;
+        --all)
+            SHOW_ALL=1
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            exit 1
+            ;;
+    esac
+}
+### END validate_arguments ###
+
+### BEGIN classify_volume ###
+classify_volume() {
+    local vmid="$1"
+    local volid="$2"
+    local storage format path
+
+    storage="${volid%%:*}"
+
+    format="$(
+        pvesm list "$storage" --vmid "$vmid" 2>/dev/null |
+        awk -v id="$volid" '$1 == id {print $2; exit}'
+    )"
+
+    case "$format" in
+        subvol)
+            path="$(pvesm path "$volid" 2>/dev/null)" || {
+                echo "UNKNOWN"
+                return
+            }
+
+            if btrfs subvolume show "$path" >/dev/null 2>&1; then
+                echo "OK"
+            else
+                echo "UNKNOWN"
+            fi
+            ;;
+        raw)
+            echo "OPEN_RAW"
+            ;;
+        *)
+            echo "UNKNOWN"
+            ;;
+    esac
+}
+### END classify_volume ###
+
+### BEGIN classify_host_path ###
+classify_host_path() {
+    local path="$1"
+    local fstype
+
+    [[ -e "$path" ]] || {
+        echo "UNKNOWN"
+        return
+    }
+
+    fstype="$(findmnt --types btrfs -T "$path" -n -o FSTYPE 2>/dev/null)" || {
+        echo "UNKNOWN"
+        return
+    }
+
+    if [[ "$fstype" == "btrfs" ]]; then
+        if btrfs subvolume show "$path" >/dev/null 2>&1; then
+            echo "HOST_BTRFS_SUBVOL"
+        else
+            echo "HOST_BTRFS_DIR"
+        fi
+    else
+        echo "EXTERNAL"
+    fi
+}
+### END classify_host_path ###
+
+### BEGIN print_entry ###
+print_entry() {
+    local vmid="$1"
+    local name="$2"
+    local object="$3"
+    local source="$4"
+    local status="$5"
+    local note="${6:-}"
+
+    if [[ "$SHOW_ALL" -eq 0 && "$status" == "OK" ]]; then
+        return
+    fi
+
+    case "$status" in
+        HOST_BTRFS_SUBVOL|HOST_BTRFS_DIR)
+            note="${note:+$note; }NICHT PVE-VERWALTET"
+            ;;
+    esac
+
+    printf "%-5s %-24s %-7s %-65s %-20s %s\n" \
+        "$vmid" "$name" "$object" "$source" "$status" "$note"
+}
+### END print_entry ###
+
+### BEGIN main ###
+main() {
+    local cfg vmid name config rootfs template
+    local object options source status note
+    local rootfs_open=0 rootfs_ok=0
+    local mount_open=0 mount_ok=0
+    local templates=0
+
+    validate_arguments "$@"
+
+    for cmd in pct pvesm findmnt btrfs; do
+        command -v "$cmd" >/dev/null 2>&1 || {
+            echo "FEHLER: Benötigtes Kommando fehlt: $cmd" >&2
+            exit 1
+        }
+    done
+
+    echo
+    echo "========== LXC BTRFS INVENTORY =========="
+    echo "Proxmox: $(pveversion --verbose 2>/dev/null | awk '/^pve-manager:/ {print $2; exit}')"
+    echo "Modus:   $([[ "$SHOW_ALL" -eq 1 ]] && echo "Vollständig" || echo "Nur offene Migrationen")"
+
+    printf "\n%-5s %-24s %-7s %-65s %-20s %s\n" \
+        "CTID" "NAME" "OBJEKT" "QUELLE" "STATUS" "HINWEIS"
+
+    printf '%s\n' "---------------------------------------------------------------------------------------------------------------"
+
+    for cfg in /etc/pve/lxc/*.conf; do
+        [[ -f "$cfg" ]] || continue
+
+        vmid="${cfg##*/}"
+        vmid="${vmid%.conf}"
+
+        config="$(pct config "$vmid" --current 2>/dev/null)" || {
+            print_entry "$vmid" "unbekannt" "CONFIG" "-" "UNKNOWN" "pct config fehlgeschlagen"
+            continue
+        }
+
+        name="$(awk -F': ' '$1 == "hostname" {print $2; exit}' <<< "$config")"
+        name="${name:-CT-$vmid}"
+
+        template="$(awk -F': ' '$1 == "template" {print $2; exit}' <<< "$config")"
+        rootfs="$(awk -F': ' '$1 == "rootfs" {sub(/^[^:]*: /, ""); print; exit}' <<< "$config")"
+
+        if [[ -n "$rootfs" ]]; then
+            source="${rootfs%%,*}"
+            status="UNKNOWN"
+            note=""
+
+            if [[ "$source" == *:* ]]; then
+                status="$(classify_volume "$vmid" "$source")"
+            else
+                status="$(classify_host_path "$source")"
+            fi
+
+            if [[ "$template" == "1" ]]; then
+                status="TEMPLATE_${status}"
+                templates=$((templates + 1))
+            elif [[ "$status" == "OK" ]]; then
+                rootfs_ok=$((rootfs_ok + 1))
+            else
+                rootfs_open=$((rootfs_open + 1))
+            fi
+
+            print_entry "$vmid" "$name" "ROOTFS" "$source" "$status" "$note"
+        fi
+
+        while IFS= read -r line; do
+            [[ "$line" =~ ^mp[0-9]+: ]] || continue
+
+            object="${line%%:*}"
+            options="${line#*: }"
+            source="${options%%,*}"
+
+            note=""
+            if [[ ",$options," == *,backup=0,* ]]; then
+                note="BACKUP=0!"
+            fi
+
+            if [[ "$source" == *:* ]]; then
+                status="$(classify_volume "$vmid" "$source")"
+            else
+                status="$(classify_host_path "$source")"
+            fi
+
+            if [[ "$status" == "OK" ]]; then
+                mount_ok=$((mount_ok + 1))
+            else
+                mount_open=$((mount_open + 1))
+            fi
+
+            print_entry "$vmid" "$name" "$object" "$source" "$status" "$note"
+
+        done <<< "$config"
+    done
+
+    echo
+    echo "========== ZUSAMMENFASSUNG =========="
+    printf "Rootfs migriert:             %d\n" "$rootfs_ok"
+    printf "Rootfs offen / zu prüfen:    %d\n" "$rootfs_open"
+    printf "Bind-Mounts migriert:        %d\n" "$mount_ok"
+    printf "Bind-Mounts offen / prüfen:  %d\n" "$mount_open"
+    printf "Templates:                   %d\n" "$templates"
+
+    echo
+    echo "Status-Legende:"
+    echo "  OK                  Proxmox-Volume, Format subvol, Btrfs bestätigt"
+    echo "  OPEN_RAW            Proxmox-Volume im RAW-Format"
+    echo "  HOST_BTRFS_SUBVOL   Host-Pfad ist Btrfs-Subvolume, nicht PVE-verwaltet"
+    echo "  HOST_BTRFS_DIR      Host-Pfad liegt auf Btrfs, ist aber kein Subvolume"
+    echo "  EXTERNAL            Host-Pfad liegt auf einem anderen Dateisystem"
+    echo "  UNKNOWN             Prüfung nicht eindeutig möglich"
+    echo "  TEMPLATE_*          Template – separat betrachten"
+
+    echo
+    echo "Hinweis: Das Skript verändert keine Konfigurationen oder Volumes."
+}
+### END main ###
+
+main "$@"
