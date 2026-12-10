@@ -171,6 +171,27 @@ Cleanup prüft Referenzen in CT-Konfigurationen und verlangt die Eingabe von `LO
 - **Quota / Größe:** Das Ziel-Subvolume wird mit Größe `0` angelegt. Eine vorhandene Mountpoint-Option `size=` wird als Konfigurationstext übernommen, aber vom Skript nicht als Btrfs-Quota eingerichtet oder geprüft.
 - **Dry-run:** Es gibt keinen Migrations-Dry-Run. Nur `inventory` arbeitet lesend.
 
+## Fehlerdiagnose und Abbruch
+
+Das Inventory zeigt pro Container Rootfs und Mountpoints mit Status wie `OPEN_RAW`, `HOST_BTRFS_DIR`, `HOST_BTRFS_SUBVOL`, `EXTERNAL` oder `UNKNOWN`. Beispiel (schematisch):
+
+```text
+CTID  NAME       OBJEKT  QUELLE                         STATUS
+101   app        ROOTFS  local-lvm:                    OPEN_RAW
+101   app        mp0     /srv/app-data                 HOST_BTRFS_DIR
+102   database   ROOTFS  fast-btrfs:102/vm-102-disk-0  OK
+```
+
+Typische Prüfpunkte:
+
+- **Ziel-Storage nicht verfügbar:** Storage-ID, Aktivierung und Node-Zuordnung mit `pvesm status` prüfen.
+- **Ziel-Volume kann nicht angelegt werden:** freien Platz und Storage-Konfiguration prüfen.
+- **rsync- oder Prüfsummenvergleich schlägt fehl:** Quelle und Ziel nicht bereinigen; Logdatei prüfen und Datenbestand vergleichen.
+- **CT startet nach Umschaltung nicht:** Rollback auf die ursprüngliche Quelle ausführen und CT-Konfiguration prüfen.
+- **Rollback meldet fehlenden Zielbezug:** Zustand kann vor dem vollständigen Anlegen bzw. Speichern des Ziel-Volumes unterbrochen worden sein. Konfiguration, Zustandsdatei und tatsächlich angelegte Volumes manuell abgleichen.
+
+Die Skripte besitzen keine automatische Resume-Funktion. Nach einem Abbruch nicht blind denselben Migrationsbefehl erneut starten: zuerst CT-Status, aktive Konfiguration, Zustandsdatei, Log und Quell-/Ziel-Volume prüfen. Ein erneuter Lauf kann sonst ein zusätzliches Ziel-Volume anlegen oder einen bereits teilweise umgestellten Zustand verschärfen.
+
 ## Deinstallation
 
 Es gibt derzeit keinen Deinstallationsbefehl. Installiert werden `/usr/local/sbin/lxc-btrfs-migrate` und Hilfsprogramme unter `/usr/local/lib/lxc-btrfs-migrate/`. Nach Abschluss aller Migrationen und Sicherung benötigter Zustandsinformationen können diese Programmdateien manuell entfernt werden. Migrierte Volumes und Containerdaten werden dadurch nicht gelöscht.
