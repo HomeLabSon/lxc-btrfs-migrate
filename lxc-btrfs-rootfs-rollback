@@ -149,6 +149,6 @@ main() {
 }
 ### END main ###
 
-source /usr/local/sbin/lxc-btrfs-migrate/common.sh
+source /usr/local/lib/lxc-btrfs-migrate/common.sh
 
 main "$@"
