@@ -29,7 +29,8 @@ fail() {
 
 ### BEGIN main ###
 main() {
-    local tmpdir archive script unexpected
+    local archive script unexpected
+    TMPDIR_INSTALL=""
 
     [[ "$EUID" -eq 0 ]] ||
         fail "Installer muss als root ausgeführt werden."
@@ -59,37 +60,37 @@ main() {
         fail "Installationspfad ist bereits belegt: $OLD_HELPER_DIR"
     fi
 
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf -- "$tmpdir"' EXIT
-    archive="$tmpdir/source.tar.gz"
+    TMPDIR_INSTALL="$(mktemp -d)"
+    trap '[[ -z "${TMPDIR_INSTALL:-}" ]] || rm -rf -- "$TMPDIR_INSTALL"' EXIT
+    archive="$TMPDIR_INSTALL/source.tar.gz"
 
     echo "Lade ${REPOSITORY} (${BRANCH}) ..."
     curl -fsSL "$BASE_URL" -o "$archive" ||
         fail "Download fehlgeschlagen."
 
-    mkdir -p "$tmpdir/source"
-    tar -xzf "$archive" --strip-components=1 -C "$tmpdir/source" ||
+    mkdir -p "$TMPDIR_INSTALL/source"
+    tar -xzf "$archive" --strip-components=1 -C "$TMPDIR_INSTALL/source" ||
         fail "Archiv konnte nicht entpackt werden."
 
     for script in "${SCRIPTS[@]}"; do
-        [[ -f "$tmpdir/source/$script" ]] ||
+        [[ -f "$TMPDIR_INSTALL/source/$script" ]] ||
             fail "Datei im Repository fehlt: $script"
     done
 
-    [[ -f "$tmpdir/source/lxc-btrfs-migrate/common.sh" ]] ||
+    [[ -f "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" ]] ||
         fail "common.sh fehlt."
-    [[ -f "$tmpdir/source/bin/lxc-btrfs-migrate" ]] ||
+    [[ -f "$TMPDIR_INSTALL/source/bin/lxc-btrfs-migrate" ]] ||
         fail "Zentrales Kommando fehlt."
 
     echo "Installiere Programme ..."
     install -d -m 0755 "$INSTALL_DIR"
 
     for script in "${SCRIPTS[@]}"; do
-        install -m 0755 "$tmpdir/source/$script" "$INSTALL_DIR/$script"
+        install -m 0755 "$TMPDIR_INSTALL/source/$script" "$INSTALL_DIR/$script"
     done
 
     install -m 0644 \
-        "$tmpdir/source/lxc-btrfs-migrate/common.sh" \
+        "$TMPDIR_INSTALL/source/lxc-btrfs-migrate/common.sh" \
         "$INSTALL_DIR/common.sh"
 
     # Altes Helper-Verzeichnis entfernen, damit dort das neue
@@ -99,7 +100,7 @@ main() {
         rmdir -- "$OLD_HELPER_DIR"
     fi
 
-    install -m 0755 "$tmpdir/source/bin/lxc-btrfs-migrate" "$COMMAND_PATH"
+    install -m 0755 "$TMPDIR_INSTALL/source/bin/lxc-btrfs-migrate" "$COMMAND_PATH"
 
     echo
     echo "Installation abgeschlossen."
