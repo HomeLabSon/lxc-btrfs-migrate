@@ -56,8 +56,8 @@ main() {
               ! -f "$OLD_HELPER_DIR/common.sh" ]]; then
             fail "Alte common.sh ist keine reguläre Datei."
         fi
-    elif [[ -e "$OLD_HELPER_DIR" ]]; then
-        fail "Installationspfad ist bereits belegt: $OLD_HELPER_DIR"
+    elif [[ -e "$OLD_HELPER_DIR" && ! -f "$OLD_HELPER_DIR" ]]; then
+        fail "Installationspfad ist weder reguläre Datei noch altes Hilfsverzeichnis: $OLD_HELPER_DIR"
     fi
 
     TMPDIR_INSTALL="$(mktemp -d)"
