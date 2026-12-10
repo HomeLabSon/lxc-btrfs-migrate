@@ -43,13 +43,17 @@ cleanup() {
 
 ### BEGIN read_rootfs_config ###
 read_rootfs_config() {
-    local status
+    local status protection
 
     [[ -f "$CFG" ]] || fail "CT-Konfiguration nicht gefunden: $CFG"
 
     status="$(pct status "$VMID")"
     [[ "$status" == *"status: stopped"* ]] ||
         fail "CT $VMID muss gestoppt sein."
+
+    protection="$(pct config "$VMID" | sed -n 's/^protection: //p')"
+    [[ "$protection" != "1" ]] ||
+        fail "CT $VMID hat Protection Mode aktiviert. Vor der Migration deaktivieren."
 
     OLD_ROOTFS="$(pct config "$VMID" | sed -n 's/^rootfs: //p')"
     [[ -n "$OLD_ROOTFS" ]] || fail "Rootfs-Eintrag fehlt."
