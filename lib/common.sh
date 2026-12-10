@@ -66,11 +66,44 @@ copy_and_verify() {
     local source="$1"
     local target="$2"
     local differences
+    local mounts mountpoint relative
+    local -a rsync_excludes=()
+
+    [[ -d "$source" ]] || fail "Quelle fehlt: $source"
+    [[ -d "$target" ]] || fail "Ziel fehlt: $target"
+
+    echo
+    echo "========== Verschachtelte Mounts erkennen =========="
+
+    mounts="$(findmnt --raw --noheadings --submounts \
+        --output TARGET --target "$source")" ||
+        fail "Mountpoints konnten nicht ermittelt werden."
+
+    while IFS= read -r mountpoint; do
+        printf -v mountpoint '%b' "$mountpoint"
+
+        [[ "$mountpoint" == "$source/"* ]] || continue
+
+        relative="${mountpoint#"$source"/}"
+        [[ -n "$relative" ]] || continue
+
+        if [[ "$relative" == *'*'* ||
+              "$relative" == *'?'* ||
+              "$relative" == *'['* ||
+              "$relative" == *']'* ||
+              "$relative" == *'\\'* ]]; then
+            fail "Nicht unterstütztes Sonderzeichen im Mountpoint: $mountpoint"
+        fi
+
+        echo "Mount-Inhalt wird ausgeschlossen: $relative"
+        rsync_excludes+=(--exclude="/${relative}/*")
+    done <<< "$mounts"
 
     echo
     echo "========== Daten kopieren =========="
 
     rsync -aHAX --numeric-ids --info=progress2 --stats \
+        "${rsync_excludes[@]}" \
         "$source/" "$target/" ||
         fail "rsync-Kopiervorgang fehlgeschlagen."
 
@@ -80,12 +113,13 @@ copy_and_verify() {
     echo
     echo "========== Prüfsummenvergleich =========="
 
-    if ! differences="$(rsync -aHAXnci --numeric-ids "$source/" "$target/")"; then
+    if ! differences="$(rsync -aHAXnci --numeric-ids \
+        "${rsync_excludes[@]}" "$source/" "$target/")"; then
         fail "rsync-Verifikation fehlgeschlagen."
     fi
 
     if [[ -n "$differences" ]]; then
-        printf '%s\n' "$differences"
+        printf '%s\\n' "$differences"
         fail "Quelle und Ziel unterscheiden sich."
     fi
 
