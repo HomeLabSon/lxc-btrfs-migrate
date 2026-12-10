@@ -6,6 +6,21 @@ Scripts to migrate Proxmox VE LXC container root filesystems and bind mounts to 
 
 The project also provides inventory and cleanup tools for managing the migration process.
 
+## Why migrate?
+
+LXC containers often use bind mounts to access data stored in directories on the Proxmox host. These paths are configured in the container, but they remain ordinary host directories outside Proxmox-managed storage.
+
+This matters most for backups and restores:
+
+- **Ordinary bind mounts are not included in vzdump backups.** Their contents need a separate backup and restore procedure.
+- **Proxmox-managed mount-point volumes can be included in vzdump/PBS backups** by enabling the `backup=1` option for the mount point.
+- **Restores become easier to manage.** Proxmox knows the volume and can recreate it as part of the container restore instead of relying on manually prepared host directories.
+- **Btrfs subvolumes provide native Btrfs capabilities**, such as space-efficient copy-on-write storage and subvolume snapshots, where supported by the configured Proxmox storage and workflow.
+
+The goal of this project is to move container data from unmanaged host paths to Proxmox-managed Btrfs subvolumes. This brings the data under Proxmox storage management and makes it possible to include eligible mount points in the regular vzdump/PBS backup workflow.
+
+The root filesystem is already part of a normal container backup. Migrating it to a managed Btrfs subvolume is about using the native subvolume format and Btrfs capabilities, not about making the root filesystem visible to vzdump for the first time.
+
 ## Features
 
 - Inventory of LXC root filesystems and mount points
