@@ -113,7 +113,6 @@ verify_rollback() {
     }
 
     pct status "$VMID"
-    pct exec "$VMID" -- findmnt /
     pct exec "$VMID" -- df -hT /
 
     echo "Rollback erfolgreich."
