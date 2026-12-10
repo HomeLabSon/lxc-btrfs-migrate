@@ -171,6 +171,7 @@ main() {
     log_message "Aktualisiere Zustandsdatei mit Ziel-Volume"
     save_rootfs_state
 
+    echo
     log_message "Mount des alten Rootfs"
     mount_source_rootfs
     log_message "Kopiere und verifiziere Rootfs-Daten"
@@ -192,9 +193,16 @@ main() {
     verify_new_rootfs
 
     echo
-    echo "========== CT starten =========="
-    log_message "Starte CT $VMID"
-    pct start "$VMID" || restore_old_rootfs
+    read -r -p "Container starten? [ja/nein] " START_ANSWER </dev/tty
+    if [[ "$START_ANSWER" == "ja" ]]; then
+        echo
+        echo "========== CT starten =========="
+        log_message "Starte CT $VMID"
+        pct start "$VMID" || restore_old_rootfs
+    else
+        log_message "CT $VMID bleibt nach der Rootfs-Umstellung gestoppt"
+        echo "CT $VMID bleibt gestoppt."
+    fi
 
     echo
     echo "========== Kontrolle =========="
@@ -203,12 +211,18 @@ main() {
     echo "Rootfs auf dem Proxmox-Host:"
     findmnt -T "$TARGET" || fail "Host-Mount des neuen Rootfs nicht gefunden."
     btrfs subvolume show "$TARGET" || fail "Btrfs-Subvolume-Prüfung fehlgeschlagen."
-    echo
-    echo "Fehlgeschlagene Dienste im Container:"
-    if pct exec "$VMID" -- sh -c 'command -v systemctl >/dev/null 2>&1'; then
-        pct exec "$VMID" -- systemctl --failed
+
+    if [[ "$START_ANSWER" == "ja" ]]; then
+        echo
+        echo "Fehlgeschlagene Dienste im Container:"
+        if pct exec "$VMID" -- sh -c 'command -v systemctl >/dev/null 2>&1'; then
+            pct exec "$VMID" -- systemctl --failed
+        else
+            echo "systemctl im Container nicht installiert – Dienstprüfung übersprungen."
+        fi
     else
-        echo "systemctl im Container nicht installiert – Dienstprüfung übersprungen."
+        echo
+        echo "Dienstprüfung übersprungen – Container ist gestoppt."
     fi
 
     echo
