@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Installer revision: 2026-12-10-2
+INSTALLER_VERSION="2026-12-10-3"
 set -Eeuo pipefail
 
 REPOSITORY="HomeLabSon/lxc-btrfs-migrate"
@@ -31,6 +31,11 @@ fail() {
 ### BEGIN main ###
 main() {
     local archive script unexpected
+
+    echo "Proxmox LXC Btrfs Migration – Installer ${INSTALLER_VERSION}"
+    echo "Repository: ${REPOSITORY}"
+    echo "Branch:     ${BRANCH}"
+    echo
     TMPDIR_INSTALL=""
 
     [[ "$EUID" -eq 0 ]] ||
@@ -99,6 +104,7 @@ main() {
 
     echo
     echo "Installation abgeschlossen."
+    echo "Installer-Version: ${INSTALLER_VERSION}"
     echo "Kommando:  $COMMAND_PATH"
     echo "Programme: $INSTALL_DIR"
     echo
