@@ -171,6 +171,27 @@ Cleanup checks references in CT configurations and requires the word `LOESCHEN`.
 - **Quota / size:** The target subvolume is allocated with size `0`. An existing `size=` mount-point option is retained as configuration text, but the script does not configure or verify a Btrfs quota for it.
 - **Dry run:** There is no migration dry-run. Only `inventory` is read-only.
 
+## Troubleshooting and interrupted runs
+
+Inventory reports each container rootfs and mount point with statuses such as `OPEN_RAW`, `HOST_BTRFS_DIR`, `HOST_BTRFS_SUBVOL`, `EXTERNAL` or `UNKNOWN`. Example (illustrative):
+
+```text
+CTID  NAME       OBJECT  SOURCE                         STATUS
+101   app        ROOTFS  local-lvm:                     OPEN_RAW
+101   app        mp0     /srv/app-data                  HOST_BTRFS_DIR
+102   database   ROOTFS  fast-btrfs:102/vm-102-disk-0   OK
+```
+
+Typical checks:
+
+- **Target storage unavailable:** check the storage ID, activation and node assignment with `pvesm status`.
+- **Target volume cannot be allocated:** check free space and storage configuration.
+- **rsync or checksum verification fails:** do not clean up either copy; inspect the log and compare the data.
+- **CT does not start after switching:** roll back to the original source and inspect the CT configuration.
+- **Rollback reports a missing target reference:** the process may have been interrupted before the target volume was fully allocated or recorded. Manually reconcile the configuration, state file and actual volumes.
+
+There is no automatic resume function. After an interruption, do not blindly rerun the migration command: first inspect the CT status, active configuration, state file, log, and source/target volumes. A new run could allocate another target volume or make a partially switched state harder to recover.
+
 ## Uninstallation
 
 There is currently no uninstall command. Installation consists of `/usr/local/sbin/lxc-btrfs-migrate` and helpers under `/usr/local/lib/lxc-btrfs-migrate/`. After all migrations are complete and required state information has been saved, these program files can be removed manually. Migrated volumes and container data are not deleted.
